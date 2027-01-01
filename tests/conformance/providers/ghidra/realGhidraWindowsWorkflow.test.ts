@@ -16,7 +16,7 @@ describe("real Windows Ghidra workflow trust boundary", () => {
     );
 
     expect(workflow.on).toEqual({
-      repository_dispatch: { types: ["real-ghidra-windows"] },
+      workflow_dispatch: null,
     });
     expect(workflow.permissions).toEqual({ contents: "read" });
     for (const name of ["native-artifact", "verify"]) {

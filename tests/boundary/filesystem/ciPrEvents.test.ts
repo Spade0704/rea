@@ -78,12 +78,7 @@ it("uses only explicit color settings in workflow fixtures", ({
 
 it("runs title validation on edits and reviews without cancelling other checks", async () => {
   const title = await workflow("pr-title.yml");
-  expect(title.on.pull_request).toMatchObject({
-    types: ["opened", "synchronize", "reopened", "edited"],
-  });
-  expect(title.on.pull_request_review).toEqual({
-    types: ["submitted", "dismissed"],
-  });
+  expect(title.on).toEqual({ workflow_dispatch: null });
   expect(title.permissions).toEqual({ "pull-requests": "read" });
   expect(title.concurrency).toBeUndefined();
   const jobs = Object.values(title.jobs);
@@ -198,7 +193,7 @@ it("requires an independent writer to approve the current fork revision", async 
 
 it("qualifies only ci:full label additions at the caller's merge revision", async () => {
   const full = await workflow("ci-full-pr.yml");
-  expect(full.on.pull_request).toMatchObject({ types: ["labeled"] });
+  expect(full.on).toEqual({ workflow_dispatch: null });
   expect(full.permissions).toEqual({ contents: "read", actions: "read" });
   expect(Object.values(full.jobs)).toEqual([
     {

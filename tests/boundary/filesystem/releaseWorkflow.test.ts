@@ -276,10 +276,12 @@ async function expectProposal(
 
 it("keeps main pushes proposal-only and gates merged-release automation", async () => {
   const workflow = await readReleaseWorkflow();
-  expect(workflow.on.push).toEqual({ branches: ["main"] });
-  expect(workflow.on.pull_request).toMatchObject({
-    types: ["closed"],
-    branches: ["main"],
+  expect(Object.keys(workflow.on)).toEqual(["workflow_dispatch"]);
+  expect(workflow.on.workflow_dispatch).toMatchObject({
+    inputs: {
+      release_branch: { required: true },
+      phase: { required: true },
+    },
   });
   const proposal = workflow.jobs["release-proposal"];
   expect(proposal.if).toBe(

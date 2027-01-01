@@ -1619,8 +1619,8 @@ it("exports every canonical scope with read authority for admission and keeps te
   const timings = z
     .object({
       on: z.object({
-        schedule: z.array(z.object({ cron: z.string() })),
         workflow_dispatch: z.unknown(),
+        schedule: z.unknown().optional(),
         workflow_run: z.unknown().optional(),
       }),
       permissions: z.record(z.string(), z.string()),
@@ -1639,7 +1639,8 @@ it("exports every canonical scope with read authority for admission and keeps te
     })
     .parse(await readWorkflow("ci-timings.yml"));
   expect(timings.on.workflow_run).toBeUndefined();
-  expect(timings.on.schedule).toHaveLength(1);
+  expect(timings.on.schedule).toBeUndefined();
+  expect(Object.keys(timings.on)).toEqual(["workflow_dispatch"]);
   expect(timings.permissions).toEqual({
     contents: "read",
     actions: "read",
@@ -2158,25 +2159,21 @@ it("leaves cancellation ownership with CI so child lanes cannot cancel another t
 });
 
 it.each([
-  ["ci.yml", null],
-  ["ci-full-pr.yml", { types: ["labeled"] }],
-  ["pr-title.yml", { types: ["opened", "synchronize", "reopened", "edited"] }],
-] as const)(
-  "admits PRs targeting stack branches in %s",
-  async (file, trigger) => {
-    const { on } = await workflow(file);
-    expect(on.pull_request).toEqual(trigger);
-    if (file === "ci.yml") expect(on.push).toEqual({ branches: ["main"] });
-  },
-);
+  ["ci.yml", ["workflow_call", "workflow_dispatch"]],
+  ["ci-full-pr.yml", ["workflow_dispatch"]],
+  ["pr-title.yml", ["workflow_dispatch"]],
+] as const)("keeps %s on fork dispatch-only triggers", async (file, triggers) => {
+  const { on } = await workflow(file);
+  expect(Object.keys(on).sort()).toEqual([...triggers]);
+  expect(on.pull_request).toBeUndefined();
+  expect(on.push).toBeUndefined();
+});
 
 it("keeps fast feedback separate from complete qualification", async () => {
   const ci = z
     .object({
       on: z.object({
-        push: z.unknown(),
-        pull_request: z.unknown(),
-        schedule: z.array(z.object({ cron: z.string() })),
+        workflow_dispatch: z.unknown(),
         workflow_call: z.object({
           inputs: z.object({
             source_sha: z.object({
@@ -2215,10 +2212,9 @@ it("keeps fast feedback separate from complete qualification", async () => {
       ),
     })
     .parse(await readWorkflow());
-  expect(ci.on.schedule).toEqual([
-    { cron: "23 1,5,7,11,13,17,19,23 * * *" },
-    { cron: "23 9,15,21 * * *" },
-    { cron: "23 3 * * *" },
+  expect(Object.keys(ci.on).sort()).toEqual([
+    "workflow_call",
+    "workflow_dispatch",
   ]);
   expect(ci.concurrency.group).toContain("'qualification' || 'feedback'");
   expect(ci.concurrency.group).toContain("inputs.source_sha ||");

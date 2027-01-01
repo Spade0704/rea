@@ -1,4 +1,3 @@
-import { posix } from "node:path";
 import { expect, it } from "vitest";
 import { z } from "zod";
 
@@ -21,49 +20,14 @@ const checks = [
   "nix/test-vm.nix",
 ];
 
-it.each([
-  {
-    input: "the flake checks and VM fixtures",
-    selected: checks,
-    unrelated: ["docs/getting-started/installation.md"],
-  },
-  {
-    input: "the managed update guard",
-    selected: ["src/application/Update.ts", "src/application/UpdateRuntime.ts"],
-    unrelated: [
-      "src/application/UpdateRuntime.release.test.ts",
-      "src/cli/updateNotice.ts",
-    ],
-  },
-  {
-    input: "the packaged CLI launcher",
-    selected: [
-      "scripts/rea.mjs",
-      "scripts/lib/cli-compiled-runtime.mjs",
-      "scripts/lib/cli-dispatch.mjs",
-      "scripts/lib/cli-process-environment.mjs",
-      "scripts/lib/runtime-admission.mjs",
-    ],
-    unrelated: ["scripts/lib/verifier-fixture.mjs"],
-  },
-])(
-  "runs the Nix installed check for changes to $input",
-  async ({ selected, unrelated }) => {
-    const workflow = z
-      .object({
-        on: z.object({
-          pull_request: z.object({ paths: z.array(z.string()) }),
-        }),
-      })
-      .parse(await readWorkflow("nix.yml"));
-    const paths = workflow.on.pull_request.paths;
-    expect(
-      [...selected, ...unrelated].filter((path) =>
-        paths.some((pattern) => posix.matchesGlob(path, pattern)),
-      ),
-    ).toEqual(selected);
-  },
-);
+it("runs the Nix installed check only on workflow_dispatch", async () => {
+  const workflow = z
+    .object({
+      on: z.object({ workflow_dispatch: z.unknown() }).strict(),
+    })
+    .parse(await readWorkflow("nix.yml"));
+  expect(Object.keys(workflow.on)).toEqual(["workflow_dispatch"]);
+});
 
 it("builds both VM outputs together and propagates lookup and build failures", async () => {
   const { jobs } = z
