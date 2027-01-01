@@ -1,4 +1,8 @@
 import {
+  qualifyJavaScriptLoaderEvidence,
+  type ApplicationGraphEvidence,
+} from "../../domain/javascript/javascriptApplicationEvidenceSchemas.js";
+import {
   createJavaScriptApplicationEdge,
   createJavaScriptApplicationNode,
 } from "../../domain/javascript/javascriptApplicationGraph.js";
@@ -6,72 +10,124 @@ import type {
   ApplicationEdge,
   ApplicationNode,
 } from "../../domain/javascript/javascriptApplicationGraphSchemas.js";
+import { compareUnicodeCodePoints } from "../../domain/unicodeCodePointOrder.js";
 
-/** Deduplicate graph entities while retaining distinct evidence observations. */
+/**
+ * Own live construction nodes and deduplicate their evidence observations.
+ * Consumers retain references but must not mutate the owned observations;
+ * nodes() finalizes their canonical order before graph validation/output.
+ */
 export class JavaScriptArtifactGraphAccumulator {
-  readonly #nodes = new Map<string, ApplicationNode>();
+  readonly #nodes = new Map<string, AccumulatedNode>();
   readonly #edges = new Map<string, ApplicationEdge>();
 
-  /** Create or merge one canonical node, retaining a stable live construction reference. */
+  constructor(
+    private readonly loaderConditions: ReadonlyMap<
+      string,
+      { readonly sha256: string; readonly condition: string }
+    > = new Map(),
+  ) {}
+
+  readonly #qualifyEvidence = (
+    evidence: ApplicationGraphEvidence,
+  ): ApplicationGraphEvidence => {
+    if (
+      !evidence.artifact.available ||
+      !evidence.location.available ||
+      (evidence.authority !== "ast-static-analysis" &&
+        evidence.authority !== "static-relationship-inference")
+    )
+      return evidence;
+    const location = evidence.location.value;
+    const path =
+      location.kind === "source-range"
+        ? location.source
+        : location.kind === "artifact-path"
+          ? location.path
+          : undefined;
+    const origin =
+      path === undefined ? undefined : this.loaderConditions.get(path);
+    return origin?.sha256 === evidence.artifact.sha256
+      ? qualifyJavaScriptLoaderEvidence(evidence, origin.condition)
+      : evidence;
+  };
+
   addNode<Input extends DisplayableNodeInput>(input: Input): ApplicationNode {
-    const created = createJavaScriptApplicationNode(displayableNode(input));
+    const created = createJavaScriptApplicationNode(
+      displayableNode(input),
+      this.loaderConditions.size === 0 ? undefined : this.#qualifyEvidence,
+    );
     const existing = this.#nodes.get(created.node_id);
     if (existing === undefined) {
-      this.#nodes.set(created.node_id, created);
+      const observationIndices = new Map<string, number>();
+      for (const observation of created.observations) {
+        const id = observation.observation_id;
+        const index = observationIndices.get(id) ?? observationIndices.size;
+        observationIndices.set(id, index);
+        created.observations[index] = observation;
+      }
+      created.observations.length = observationIndices.size;
+      this.#nodes.set(created.node_id, {
+        node: created,
+        observationIndices,
+        dirty: false,
+      });
       return created;
     }
-    const bySemanticId = new Map(
-      [...existing.observations, ...created.observations].map((observation) => [
-        observation.observation_id,
-        observation,
-      ]),
-    );
-    const observations = [...bySemanticId.values()].sort((left, right) =>
-      left.observation_id < right.observation_id
-        ? -1
-        : left.observation_id > right.observation_id
-          ? 1
-          : 0,
-    );
-    // Both factories already validated and identified these observations.
-    // Replacing the node retained every previous observation array through
-    // path/chunk/IPC indexes when multiple paths shared an entity identity.
-    existing.observations.length = 0;
-    for (const observation of observations)
-      existing.observations.push(observation);
-    return existing;
+    const observations = existing.node.observations;
+    for (const observation of created.observations) {
+      const index = existing.observationIndices.get(observation.observation_id);
+      if (index === undefined) {
+        existing.observationIndices.set(
+          observation.observation_id,
+          observations.length,
+        );
+        observations.push(observation);
+        existing.dirty = true;
+      } else observations[index] = observation;
+    }
+    return existing.node;
   }
 
-  /** Create or replace one canonical edge by semantic identifier. */
   addEdge(input: unknown): ApplicationEdge {
-    const edge = createJavaScriptApplicationEdge(input);
+    const edge = createJavaScriptApplicationEdge(
+      input,
+      this.loaderConditions.size === 0 ? undefined : this.#qualifyEvidence,
+    );
     this.#edges.set(edge.edge_id, edge);
     return edge;
   }
 
-  /** Return all accumulated canonical nodes. */
   nodes(): readonly ApplicationNode[] {
-    return [...this.#nodes.values()];
+    return [...this.#nodes.values()].map((entry) => {
+      if (entry.dirty) {
+        entry.node.observations.sort((left, right) =>
+          compareUnicodeCodePoints(left.observation_id, right.observation_id),
+        );
+        entry.observationIndices.clear();
+        for (const [index, observation] of entry.node.observations.entries())
+          entry.observationIndices.set(observation.observation_id, index);
+        entry.dirty = false;
+      }
+      return entry.node;
+    });
   }
 
-  /** Return all accumulated canonical edges. */
   edges(): readonly ApplicationEdge[] {
     return [...this.#edges.values()];
   }
 }
 
-/** Node fields whose display form is normalized before validation. */
+interface AccumulatedNode {
+  readonly node: ApplicationNode;
+  readonly observationIndices: Map<string, number>;
+  dirty: boolean;
+}
+
 interface DisplayableNodeInput {
   readonly observations: readonly { readonly label: string | null }[];
 }
 
-/**
- * Static findings can carry legal empty strings, such as `fetch("")`,
- * `require("")`, or a source map's `sources: [""]`. Labels must be nonempty,
- * so an empty value has no label rather than synthetic text that a real value
- * could share; literal feature seeds match labels. Identities and observation
- * properties keep the exact value.
- */
 const displayableNode = (
   input: DisplayableNodeInput,
 ): DisplayableNodeInput => ({

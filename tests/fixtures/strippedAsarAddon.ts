@@ -10,7 +10,6 @@ interface AdditionalAsarFile {
   readonly contents: string;
 }
 
-/** Create an Electron ASAR, then model a distro-stripped unpacked native addon. */
 export const createStrippedAsarAddon = async (
   additionalFiles: readonly AdditionalAsarFile[] = [],
 ) => {
@@ -29,7 +28,7 @@ export const createStrippedAsarAddon = async (
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, file.contents);
   }
-  await createPackageWithOptions(source, archive, { unpack: "**/*.node" });
+  await createPackageWithOptions(source, archive, { unpack: "*.node" });
   await writeFile(
     join(`${archive}.unpacked`, "node_modules", "btime", "binding.node"),
     stripped,

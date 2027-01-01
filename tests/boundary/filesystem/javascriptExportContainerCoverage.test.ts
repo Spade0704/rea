@@ -1,15 +1,12 @@
+import { defaultParserExportComparison } from "../../fixtures/javascriptExportComparison.js";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { parseApplicationGraphEvidence } from "../../../src/application/javascript/JavaScriptApplicationEvidenceGraph.js";
-import { analyzeJavaScriptApplication } from "../../support/javascriptApplicationScope.js";
+import { analyzeJavaScriptFixture } from "../../support/javascriptApplicationScope.js";
 import { compareJavaScriptExportShapesEvidence } from "../../../src/application/javascript/JavaScriptApplicationWorkflowService.js";
-import { parseEvidence } from "../../../src/domain/evidence.js";
-import {
-  javaScriptExportShapeComparisonResultSchema,
-  projectedExportReturnShapesSchema,
-} from "../../../src/domain/javascript/javascriptExportShapeComparisonSchemas.js";
+import { projectedExportReturnShapesSchema } from "../../../src/domain/javascript/javascriptExportShapeComparisonSchemas.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { writeFixtureFiles } from "../../support/javascriptApplicationFixture.js";
 
@@ -20,46 +17,40 @@ describe("JavaScript export container coverage through authenticated Evidence", 
       before: "",
       after: ", options: {}",
       paths: ["/options"],
-      addedPaths: ["/options"],
     },
     {
       name: "empty array",
       before: "",
       after: ", options: []",
       paths: ["/options"],
-      addedPaths: ["/options"],
     },
     {
       name: "nested object",
       before: ", options: {}",
       after: ", options: { nested: {} }",
       paths: ["/options/nested"],
-      addedPaths: ["/options/nested"],
     },
     {
       name: "nested array",
       before: ", options: []",
       after: ", options: [[]]",
       paths: ["/options/0"],
-      addedPaths: ["/options/0"],
     },
     {
       name: "container subtree",
       before: "",
       after: ", options: { nested: {} }",
       paths: ["/options", "/options/nested"],
-      addedPaths: ["/options"],
     },
     {
       name: "escaped property keys",
       before: ', "a/b~c": {}',
       after: ', "a/b~c": { "d/e~f": [] }',
       paths: ["/a~1b~0c/d~1e~0f"],
-      addedPaths: ["/a~1b~0c/d~1e~0f"],
     },
   ])(
     "reports $name presence independently of unresolved values in both directions",
-    async ({ before, after, paths, addedPaths }) => {
+    async ({ before, after, paths }) => {
       const [absent, retained] = await analyzeReturns(before, after);
       for (const path of paths) {
         expect(
@@ -86,8 +77,8 @@ describe("JavaScript export container coverage through authenticated Evidence", 
           added: 0,
           removed: 0,
           changed: 0,
-          unknown: paths.length - addedPaths.length,
-          [status]: addedPaths.length,
+          unknown: 0,
+          [status]: paths.length,
         });
         expect(result.changes).toHaveLength(paths.length);
         expect(result.changes).toEqual(
@@ -95,7 +86,7 @@ describe("JavaScript export container coverage through authenticated Evidence", 
             paths.map((path) =>
               expect.objectContaining({
                 path,
-                status: addedPaths.includes(path) ? status : "unknown",
+                status,
                 discriminant: { path: "/type", value: "item" },
                 left: expect.objectContaining({
                   availability: leftAvailability,
@@ -109,20 +100,13 @@ describe("JavaScript export container coverage through authenticated Evidence", 
                   left.evidence.evidence_id,
                   right.evidence.evidence_id,
                 ],
-                limitations: addedPaths.includes(path)
-                  ? []
-                  : [
-                      "The static value or relevant parent-property coverage is incomplete.",
-                    ],
+                limitations: [],
               }),
             ),
           ),
         );
         expect(result.coverage).toMatchObject({
-          status:
-            addedPaths.length === paths.length
-              ? "complete-within-inputs"
-              : "partial",
+          status: "complete-within-inputs",
           paired_variants: 1,
           unpaired_left_variants: 0,
           unpaired_right_variants: 0,
@@ -230,9 +214,8 @@ const analyzeReturn = async (root: string, properties: string) => {
   const expression = `{ type: "item"${properties} }`;
   const prefix = "export default () => (";
   await writeFixtureFiles(root, { "parser.mjs": `${prefix}${expression});\n` });
-  const analyzed = await analyzeJavaScriptApplication({ input_path: root });
-  if (!analyzed.ok) throw analyzed.error;
-  const parsed = parseApplicationGraphEvidence(analyzed.value);
+  const analyzed = await analyzeJavaScriptFixture(root);
+  const parsed = parseApplicationGraphEvidence(analyzed);
   if (!parsed.ok) throw new Error("Analysis Evidence must parse");
   const source = parsed.value;
   const observation = source.graph.nodes
@@ -258,19 +241,12 @@ const analyzeReturn = async (root: string, properties: string) => {
 };
 
 const compareEvidence = (left: Source, right: Source) => {
-  const compared = compareJavaScriptExportShapesEvidence({
-    left: left.evidence,
-    right: right.evidence,
-    left_module_path: "parser.mjs",
-    left_export_name: "default",
-    right_module_path: "parser.mjs",
-    right_export_name: "default",
-  });
-  if (!compared.ok) throw compared.error;
-  const evidence = parseEvidence(compared.value);
-  const result = javaScriptExportShapeComparisonResultSchema.parse(
-    evidence.normalized_result,
+  const compared = compareJavaScriptExportShapesEvidence(
+    defaultParserExportComparison(left.evidence, right.evidence),
   );
+  if (!compared.ok) throw compared.error;
+  const evidence = compared.value.evidence;
+  const result = compared.value.result;
   const evidenceLinks = [left.evidence.evidence_id, right.evidence.evidence_id];
   expect(evidence).toMatchObject({
     operation: "compare_javascript_export_shapes",

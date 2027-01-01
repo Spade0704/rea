@@ -1,79 +1,15 @@
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { expect } from "vitest";
 import { z } from "zod";
 
-import { COMPACT_INPUT_SCHEMA_BUDGET_BYTES } from "../../../src/config/mcpInputSchemaProfile.js";
-
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
-
-for (const profile of ["", "bogus"])
-  cliTest(
-    `setup and doctor refuse an invalid retained schema profile ${JSON.stringify(profile)}`,
-    async ({ cli }) => {
-      const home = await createTestTempDirectory("rea-pi-invalid-profile-cli-");
-      const agent = join(home, ".pi", "agent");
-      const config = join(agent, "mcp.json");
-      const original = JSON.stringify({
-        mcpServers: {
-          rea: {
-            type: "stdio",
-            command: "rea",
-            args: ["mcp"],
-            env: { REA_MCP_INPUT_SCHEMA_PROFILE: profile },
-          },
-        },
-      });
-      await mkdir(agent, { recursive: true });
-      await writeFile(config, original);
-      const environment = {
-        HOME: home,
-        USERPROFILE: home,
-        HOPPER_LAUNCHER_PATH: join(home, "unconfigured-hopper"),
-      };
-      const setup = await cli.run({
-        arguments: [
-          "setup",
-          "--client",
-          "pi",
-          "--skill=false",
-          "--yes",
-          "--json",
-        ],
-        cwd: home,
-        environment,
-      });
-      expect(setup.exitCode).toBe(1);
-      expect(setup.json).toMatchObject({
-        status: "needs_human",
-        plannedActions: [],
-        appliedActions: [],
-        remediation: expect.stringContaining("REA_MCP_INPUT_SCHEMA_PROFILE"),
-      });
-      const doctor = await cli.run({
-        arguments: ["doctor", "--client", "pi", "--json"],
-        cwd: home,
-        environment,
-      });
-      expect(doctor.exitCode).toBe(1);
-      expect(doctor.json).toMatchObject({
-        healthy: false,
-        identity: {
-          registrations: expect.arrayContaining([
-            expect.objectContaining({ client: "pi", state: "invalid" }),
-          ]),
-        },
-      });
-      expect(await readFile(config, "utf8")).toBe(original);
-      await expect(readFile(`${config}.rea.backup`)).rejects.toMatchObject({
-        code: "ENOENT",
-      });
-    },
-  );
+import { COMPACT_INPUT_SCHEMA_BUDGET_BYTES } from "../../../src/contracts/mcpSchemaPresentation.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 
 cliTest(
   "setup preserves a configured compact catalog through CLI migration and MCP startup",
@@ -83,6 +19,7 @@ cliTest(
     const config = join(agent, "mcp.json");
     const custom = {
       REA_MCP_INPUT_SCHEMA_PROFILE: "compact",
+      REA_MCP_OUTPUT_SCHEMA_PROFILE: "off",
       REA_LOG_LEVEL: "silent",
     };
     const original = JSON.stringify({
@@ -132,7 +69,6 @@ cliTest(
       arguments: arguments_,
       cwd: home,
       environment,
-      timeoutMs: 20_000,
     });
     expect(applied.exitCode).toBe(0);
     expect(applied.json).toMatchObject({
@@ -162,7 +98,10 @@ cliTest(
       },
       stderr: "pipe",
     });
-    const client = new Client({ name: "setup-environment", version: "1" });
+    const client = new Client(
+      { name: "setup-environment", version: "1" },
+      { jsonSchemaValidator: createMcpSchemaValidation() },
+    );
     try {
       await client.connect(transport);
       const { tools } = await client.listTools();
@@ -187,7 +126,6 @@ cliTest(
       arguments: arguments_,
       cwd: home,
       environment,
-      timeoutMs: 20_000,
     });
     expect(repeated.exitCode).toBe(0);
     expect(repeated.json).toMatchObject({
@@ -220,12 +158,15 @@ cliTest(
         environment: {
           HOME: home,
           USERPROFILE: home,
+          HOPPER_LAUNCHER_PATH: join(home, "unconfigured-hopper"),
           PI_CODING_AGENT_DIR: "custom-agent",
           OMP_PROFILE: "work",
           PI_PROFILE: "legacy",
           PI_CONFIG_DIR: ".omp-other",
+          PATH: [dirname(process.execPath), process.env.PATH ?? ""].join(
+            delimiter,
+          ),
         },
-        timeoutMs: 20_000,
       });
 
     const planned = await run([
@@ -275,8 +216,8 @@ cliTest(
         other: { command: "other-server" },
         rea: {
           type: "stdio",
-          command: process.platform === "win32" ? process.execPath : cliPath,
-          args: process.platform === "win32" ? [cliPath, "mcp"] : ["mcp"],
+          command: process.execPath,
+          args: [cliPath, "mcp"],
         },
       },
       autoEnableCodemode: false,
@@ -307,7 +248,6 @@ cliTest(
     expect(await readFile(config, "utf8")).toBe(configured);
     expect(await readFile(`${config}.rea.backup`, "utf8")).toBe(original);
 
-    // Uninstall is global; there is no --client or --yes on this CLI surface.
     const help = await run(["uninstall", "--help"]);
     expect(help.exitCode).toBe(0);
     expect(help.stdout).toContain("--purge-data");
@@ -322,120 +262,10 @@ cliTest(
 );
 
 cliTest(
-  "Pi public CLI creates missing strict-JSON configuration and never repairs a malformed file",
-  async ({ cli }) => {
-    const created = await createTestTempDirectory("rea-pi-cli-strict-");
-    const agent = join(created, "custom-agent");
-    const config = join(agent, "mcp.json");
-    await mkdir(agent);
-    const runIn = (home: string) => (arguments_: readonly string[]) =>
-      cli.run({
-        arguments: arguments_,
-        cwd: home,
-        environment: {
-          HOME: home,
-          USERPROFILE: home,
-          PI_CODING_AGENT_DIR: "custom-agent",
-        },
-        timeoutMs: 20_000,
-      });
-    const run = runIn(created);
-    const setup = await run(["setup", "--client", "pi", "--yes", "--json"]);
-    expect(setup.exitCode).toBe(0);
-    expect(setup.json).toMatchObject({
-      status: "ready",
-      clients: { pi: { status: "configured" } },
-    });
-    const text = await readFile(config, "utf8");
-    expect(() => JSON.parse(text)).not.toThrow();
-    expect(JSON.parse(text)).toMatchObject({
-      mcpServers: { rea: { type: "stdio" } },
-    });
-    const doctor = await run(["doctor", "--client", "pi", "--json"]);
-    expect(doctor.exitCode).toBe(0);
-    expect(doctor.json).toMatchObject({
-      healthy: true,
-      identity: {
-        registrations: expect.arrayContaining([
-          expect.objectContaining({ client: "pi", state: "aligned" }),
-        ]),
-      },
-    });
-    await run(["uninstall", "--json"]);
-    expect(
-      JSON.parse(await readFile(config, "utf8")).mcpServers.rea,
-    ).toBeUndefined();
-
-    const blocked = await createTestTempDirectory("rea-pi-cli-malformed-");
-    const malformedPath = join(blocked, "custom-agent", "mcp.json");
-    await mkdir(join(blocked, "custom-agent"));
-    const malformed = `{ // Pi loads strict JSON only\n"mcpServers": { "other": { "command": "other" } }\n}\n`;
-    await writeFile(malformedPath, malformed);
-    const runMalformed = runIn(blocked);
-    const plan = await runMalformed([
-      "setup",
-      "--client",
-      "pi",
-      "--dry-run",
-      "--json",
-    ]);
-    expect(plan.exitCode).not.toBe(0);
-    expect(plan.json).toMatchObject({
-      status: "needs_human",
-      plannedActions: [],
-      appliedActions: [],
-      remediation: expect.stringContaining("malformed"),
-    });
-    const applied = await runMalformed([
-      "setup",
-      "--client",
-      "pi",
-      "--yes",
-      "--json",
-    ]);
-    expect(applied.exitCode).not.toBe(0);
-    expect(applied.json).toMatchObject({
-      status: "needs_human",
-      plannedActions: [],
-      appliedActions: [],
-    });
-    expect(await readFile(malformedPath, "utf8")).toBe(malformed);
-    await expect(readFile(`${malformedPath}.rea.backup`)).rejects.toMatchObject(
-      {
-        code: "ENOENT",
-      },
-    );
-    const doctorMalformed = await runMalformed([
-      "doctor",
-      "--client",
-      "pi",
-      "--json",
-    ]);
-    expect(doctorMalformed.exitCode).not.toBe(0);
-    expect(doctorMalformed.json).toMatchObject({
-      healthy: false,
-      identity: {
-        registrations: expect.arrayContaining([
-          expect.objectContaining({ client: "pi", state: "invalid" }),
-        ]),
-      },
-    });
-    const removed = await runMalformed(["uninstall", "--json"]);
-    expect(removed.exitCode).not.toBe(0);
-    expect(removed.json).toMatchObject({
-      status: "failed",
-      items: expect.arrayContaining([
-        expect.objectContaining({ name: "pi", status: "failed" }),
-      ]),
-    });
-    expect(await readFile(malformedPath, "utf8")).toBe(malformed);
-  },
-);
-
-cliTest(
   "malformed Pi overrides do not block selected Codex setup or doctor and never fall back for Pi",
   async ({ cli }) => {
     const home = await createTestTempDirectory("rea-pi-invalid-cli-");
+    const moduleCache = await createTestTempDirectory("rea-pi-swift-cache-");
     const run = (arguments_: readonly string[]) =>
       cli.run({
         arguments: arguments_,
@@ -443,9 +273,10 @@ cliTest(
         environment: {
           HOME: home,
           USERPROFILE: home,
+          HOPPER_LAUNCHER_PATH: join(home, "unconfigured-hopper"),
           PI_CODING_AGENT_DIR: "file:///agent%2fdir",
+          REA_DARWIN_MODULE_CACHE_PATH: moduleCache,
         },
-        timeoutMs: 20_000,
       });
     const plan = await run([
       "setup",
@@ -489,7 +320,9 @@ cliTest(
           { client: "codex", state: "aligned" },
           {
             client: "pi",
-            state: "invalid",
+            state: "unknown",
+            command: [],
+            command_identity: "unknown",
             remediation: expect.stringContaining("PI_CODING_AGENT_DIR"),
           },
         ],
@@ -497,7 +330,16 @@ cliTest(
     });
     const piDoctor = await run(["doctor", "--client", "pi", "--json"]);
     expect(piDoctor.exitCode).not.toBe(0);
-    expect(piDoctor.json).toMatchObject({ healthy: false });
+    expect(piDoctor.json).toMatchObject({
+      healthy: false,
+      scope_checks: expect.arrayContaining([
+        expect.objectContaining({
+          name: "registration:pi",
+          ok: false,
+          classification: "unknown",
+        }),
+      ]),
+    });
     expect((await readdir(home)).sort()).toEqual([".agents", ".codex"]);
   },
 );

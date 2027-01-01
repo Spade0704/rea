@@ -1,24 +1,151 @@
-import { execFile } from "node:child_process";
+import { unknownTarget } from "../../../src/domain/targetIdentity.js";
 import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-import { expect, it } from "vitest";
+import { afterAll, expect, it } from "vitest";
+import { z } from "zod";
 
-import { toolContract } from "../../../src/contracts/toolContracts.js";
-import { parseEvidence } from "../../../src/domain/evidence.js";
+import { contractNamed } from "../../../src/cli/contractCliDescription.js";
+import { SESSION_TOOL_CONTRACTS } from "../../../src/contracts/sessionToolContracts.js";
+import { createEvidence, parseEvidence } from "../../../src/domain/evidence.js";
+import { EMPTY_PROCESS_CAPTURE_EXAMPLE } from "../../../src/domain/process/processCaptureExample.js";
+import {
+  captureOutput,
+  processCaptureResult,
+} from "../../support/process/processCaptureResult.js";
+import { PROCESS_PROVIDER } from "../../../src/domain/process/processEvidenceProvider.js";
 import { itWithCaptureCapability as captureTest } from "../../boundary/process/processCaptureCapability.js";
-import { connectLocalToolsMcp } from "../../fixtures/localToolsMcp.js";
+import {
+  connectLocalToolsMcp,
+  lazyLocalToolsMcp,
+} from "../../fixtures/localToolsMcp.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { createSharedCliRunner } from "../../support/cli/cliFixture.js";
 
-const execute = promisify(execFile);
-const cli = fileURLToPath(new URL("../../../scripts/rea.mjs", import.meta.url));
+const processComparisonOutput = contractNamed(
+  SESSION_TOOL_CONTRACTS,
+  "compare_process_captures",
+).outputSchema;
+
+const sharedMcp = lazyLocalToolsMcp();
+const runSharedCli = createSharedCliRunner(afterAll);
 const nul = "/tmp/selected\0filename";
 const electron = {
   executable_path: "/tmp/Electron",
   application_path: "/tmp/main.js",
 };
+
+it("keeps overall replay verification unknown when capture divergence is unknown", async () => {
+  const { call } = await connectLocalToolsMcp();
+  const captureEvidence = (
+    side: "left" | "right",
+    {
+      environmentUnknown = false,
+      exitCode = 0,
+    }: {
+      readonly environmentUnknown?: boolean;
+      readonly exitCode?: number;
+    } = {},
+  ) =>
+    createEvidence(unknownTarget("not-observed"), PROCESS_PROVIDER, {
+      predicateType: "rea.process-capture",
+      operation: "capture_process_scenario",
+      parameters: { side },
+      result: {
+        ...EMPTY_PROCESS_CAPTURE_EXAMPLE,
+        exit: { ...EMPTY_PROCESS_CAPTURE_EXAMPLE.exit, code: exitCode },
+        residual_unknowns: environmentUnknown
+          ? [
+              {
+                scope: "environment",
+                reason:
+                  "Inherited host environment variables are not recorded.",
+              },
+            ]
+          : [],
+      },
+      confidence: "observed",
+      authority: "controlled-replay",
+      environment: {
+        id: "fixture-process",
+        platform: "fixture",
+        architecture: "fixture",
+        isolation: "process",
+      },
+    });
+  const compare = async (left: unknown, right: unknown) => {
+    const response = await call("compare_process_captures", { left, right });
+    expect(response.isError, JSON.stringify(response)).not.toBe(true);
+    return processComparisonOutput.parse(response.structuredContent);
+  };
+  const verify = async (
+    comparison: { readonly evidence_id: string },
+    dimension: "overall" | "terminal",
+  ) => {
+    const response = await call("verify_reconstruction", {
+      specification: {
+        name: "Overall replay compatibility",
+        claims: [
+          {
+            kind: "behavioral",
+            claim_id: dimension,
+            title: "Replay behavior agrees",
+            comparison_evidence_id: comparison.evidence_id,
+            dimension,
+          },
+        ],
+      },
+    });
+    expect(response.isError, JSON.stringify(response)).not.toBe(true);
+    return contractNamed(
+      SESSION_TOOL_CONTRACTS,
+      "verify_reconstruction",
+    ).outputSchema.parse(response.structuredContent).normalized_result;
+  };
+
+  const complete = await compare(
+    captureEvidence("left"),
+    captureEvidence("right"),
+  );
+  expect((await verify(complete, "overall")).status).toBe("pass");
+
+  const incomplete = await compare(
+    captureEvidence("left", { environmentUnknown: true }),
+    captureEvidence("right", { environmentUnknown: true }),
+  );
+  expect(incomplete.normalized_result).toMatchObject({
+    status: "unchanged",
+    first_divergence: {
+      status: "unknown",
+      reason: "Residual unknowns prevent proving that no divergence occurred.",
+    },
+  });
+  const overall = await verify(incomplete, "overall");
+  expect(overall.status).toBe("unknown");
+  expect(overall.claims.items[0]?.limitations).toContain(
+    "Residual unknowns prevent proving that no divergence occurred.",
+  );
+  expect((await verify(incomplete, "terminal")).status).toBe("pass");
+
+  const changed = await compare(
+    captureEvidence("left", { environmentUnknown: true }),
+    captureEvidence("right", { environmentUnknown: true, exitCode: 1 }),
+  );
+  expect((await verify(changed, "overall")).status).toBe("fail");
+});
+
+const runCliExpectingInputError = async (
+  scenarioPath: string,
+): Promise<unknown> => {
+  const failure = await runSharedCli([
+    "capture-process",
+    scenarioPath,
+    "--json",
+  ]);
+  expect(failure.exitCode, failure.stdout + failure.stderr).toBe(1);
+  return JSON.parse(failure.stdout) as unknown;
+};
+
 const pathRequests: readonly [string, Record<string, unknown>][] = [
   ["open_binary", { path: nul }],
   ["open_binary", { path: process.execPath, snapshot_path: nul }],
@@ -34,11 +161,26 @@ const pathRequests: readonly [string, Record<string, unknown>][] = [
     "inspect_android_method",
     { path: nul, class_name: "probe.Class", method_name: "run" },
   ],
+  [
+    "inspect_android_class",
+    { path: "/tmp/probe.apk", class_name: "probe.Class", mapping_path: nul },
+  ],
+  [
+    "inspect_android_method",
+    {
+      path: "/tmp/probe.apk",
+      class_name: "probe.Class",
+      method_name: "run",
+      mapping_path: nul,
+    },
+  ],
   ["trace_android_references", { path: nul, class_name: "probe.Class" }],
   ["inspect_firmware_regions", { path: nul }],
   ["extract_firmware", { path: nul, output_directory: "/tmp/out" }],
   ["extract_firmware", { path: "/tmp/firmware.bin", output_directory: nul }],
   ["inspect_plist", { path: nul }],
+  ["inspect_with_objdump", { path: nul, operation: "file_headers" }],
+  ["execute_rizin_command", { path: nul, command: "iI" }],
   ...[
     { kind: "function", name: "main\0suffix" },
     { kind: "function", name: "main", module: "lib.dylib\0suffix" },
@@ -91,24 +233,226 @@ const pathRequests: readonly [string, Record<string, unknown>][] = [
   ),
   ["capture_electron_scenario", { ...electron, args: ["a\0b"] }],
   ["demangle_swift", { symbols: ["abc\0def"] }],
+  ["inspect_web_network_capture", { capture_path: nul, format: "har" }],
+  [
+    "export_web_scripts",
+    { capture_path: nul, output_directory: "/tmp/exported-scripts" },
+  ],
+  ["inspect_pe_resources", { path: nul }],
+  ["inspect_windows_minidump", { path: nul }],
+  ["inspect_pe_certificates", { path: nul }],
+  ["inspect_pe_imports", { path: nul }],
+  ["inspect_windows_shortcut", { path: nul }],
+  ["inspect_native_exports", { path: nul }],
+  ["inspect_elf_notes", { path: nul }],
+  ["inspect_dwarf_units", { path: nul }],
+  ["identify_native_toolchain", { path: nul }],
+  ["inspect_elf_debug_link", { path: nul }],
+  ["inspect_elf_debug_link", { path: "/tmp/prog", candidate_path: nul }],
+  ["inspect_native_initializers", { path: nul }],
+  ["inspect_elf_unwind_ranges", { path: nul }],
+  ["inspect_macho_function_starts", { path: nul }],
+  ["inspect_apple_ips", { path: nul }],
+  ["inspect_provisioning_profile", { path: nul }],
+  ["inspect_privacy_manifests", { path: nul }],
+  ["inspect_devicetree", { path: nul }],
+  ["inspect_kernel_module", { path: nul }],
+  ["inspect_elf_dependencies", { path: nul }],
+  ["inspect_kernel_build_config", { path: nul }],
+  ["inspect_pe_load_config", { path: nul }],
+  ["inspect_pe_overlay", { path: nul }],
+  ["audit_release_exposure", { path: nul }],
+  ["inspect_binary_hardening", { path: nul }],
+  ["inspect_python_pyc", { path: nul }],
+  ["inspect_deb_package", { path: nul }],
+  ["inspect_nuget_nupkg", { path: nul }],
+  ["inspect_python_wheel", { path: nul }],
+  ["inspect_vsix_package", { path: nul }],
+  ["inspect_baml", { path: nul }],
+  ["inspect_uniffi_library", { path: nul }],
+  ["inspect_cpp_classes", { path: nul }],
+  ["recover_protobuf_descriptors", { path: nul }],
+  ["inventory_managed_features", { path: nul }],
+  ["inspect_oci_image_layout", { path: nul }],
+  ["inspect_yara_matches", { path: nul, rule_paths: ["/tmp/rules.yar"] }],
+  ["inspect_yara_matches", { path: "/tmp/sample.bin", rule_paths: [nul] }],
+  ["inspect_erlang_beam", { path: nul }],
+  ["inspect_binary_layout", { path: nul }],
+  ["inspect_recorded_crash", { path: nul }],
+  ["inspect_wasm_artifact", { path: nul }],
+  ["inspect_wasm_artifact", { path: "/tmp/sample.wasm", glue_paths: [nul] }],
+  [
+    "inspect_wasm_artifact",
+    { path: "/tmp/sample.wasm", candidate_paths: [nul] },
+  ],
+  ["inspect_evm_interface", { path: nul, encoding: "raw" }],
+  [
+    "export_web_scripts",
+    { capture_path: "/tmp/capture.json", output_directory: nul },
+  ],
+  [
+    "trace_web_source_location",
+    {
+      manifest_path: nul,
+      script_index: 0,
+      source_map: { path: "/tmp/source.map", url: "http://127.0.0.1/a" },
+      generated_position: { line: 1, column: 0 },
+    },
+  ],
+  [
+    "trace_web_source_location",
+    {
+      manifest_path: "/tmp/manifest.json",
+      script_index: 0,
+      source_map: { path: nul, url: "http://127.0.0.1/a" },
+      generated_position: { line: 1, column: 0 },
+    },
+  ],
+  ["trace_web_module_imports", { manifest_path: nul, script_index: 0 }],
+  [
+    "trace_web_module_imports",
+    {
+      manifest_path: "/tmp/manifest.json",
+      script_index: 0,
+      import_map: { path: nul, base_url: "http://127.0.0.1/a" },
+    },
+  ],
+  ["start_frida_session", { mode: "spawn", device_id: "local", program: nul }],
+  [
+    "load_frida_script",
+    {
+      session_id: "00000000-0000-4000-8000-000000000001",
+      source_kind: "file",
+      path: nul,
+    },
+  ],
+  [
+    "instrument_with_frida",
+    {
+      mode: "spawn",
+      device_id: "local",
+      program: nul,
+      source_kind: "inline",
+      source: "send(1);",
+    },
+  ],
+  [
+    "instrument_with_frida",
+    {
+      mode: "spawn",
+      device_id: "local",
+      program: "/bin/true",
+      source_kind: "file",
+      path: nul,
+    },
+  ],
+  ["start_rizin_debug_session", { path: nul, inferior_tty: "/dev/pts/7" }],
+  ["start_rizin_debug_session", { path: "/tmp/program", inferior_tty: nul }],
+  ["start_gdb_session", { inferior_tty: nul }],
 ];
 
+const nulIssuePaths = (
+  value: unknown,
+  path: readonly (string | number)[] = [],
+): (string | number)[][] => {
+  if (typeof value === "string") return value.includes("\0") ? [[...path]] : [];
+  if (Array.isArray(value))
+    return value.flatMap((item, index) =>
+      nulIssuePaths(item, [...path, index]),
+    );
+  if (typeof value === "object" && value !== null)
+    return Object.entries(value).flatMap(([key, item]) =>
+      nulIssuePaths(item, [...path, key]),
+    );
+  return [];
+};
+
 it("rejects OS-invalid local inputs through the real advertised MCP contracts", async () => {
-  const { call } = await connectLocalToolsMcp();
+  const { call } = await sharedMcp();
+  const checked: string[] = [];
   for (const [name, arguments_] of pathRequests) {
-    const response = await call(name, arguments_);
-    expect(response.isError, name).toBe(true);
-    expect(JSON.stringify(response.content), name).toContain("NUL");
+    const paths = nulIssuePaths(arguments_);
+    expect(paths.length, name).toBeGreaterThan(0);
+    const error = parseMcpToolError(await call(name, arguments_)).error;
+    expect(error, name).toMatchObject({
+      code: "invalid_request",
+      details: { operation: name },
+    });
+    const issues = z
+      .object({
+        issues: z.array(
+          z.object({
+            path: z.array(z.union([z.string(), z.number()])),
+            reason: z.string(),
+            message: z.string(),
+            expected: z.unknown().optional(),
+          }),
+        ),
+      })
+      .parse(error.details).issues;
+    expect(issues, name).toEqual(
+      expect.arrayContaining(
+        paths.map((path) =>
+          expect.objectContaining({
+            path,
+            reason: "invalid_format",
+            expected: "regex",
+            message: expect.stringMatching(/\bNUL\b|null byte|zero byte/i),
+          }),
+        ),
+      ),
+    );
+    checked.push(name);
   }
-  const relative = await call("extract_firmware", {
-    path: "/tmp/firmware.bin",
-    output_directory: "relative-output",
-  });
-  expect(relative.isError).toBe(true);
-  expect(JSON.stringify(relative.content)).toContain(
-    "absolute local filesystem path",
+  expect(checked).toEqual(
+    expect.arrayContaining([
+      "extract_firmware",
+      "inspect_wasm_artifact",
+      "demangle_swift",
+      "capture_electron_scenario",
+    ]),
   );
 });
+
+it.each([
+  [
+    "extract_firmware",
+    { path: "/tmp/firmware.bin", output_directory: "relative-output" },
+    "output_directory",
+  ],
+  ["inspect_pcap_capture", { path: "capture.pcap" }, "path"],
+  [
+    "start_rizin_debug_session",
+    { path: "program", inferior_tty: "/dev/pts/7" },
+    "path",
+  ],
+  [
+    "start_rizin_debug_session",
+    { path: "/tmp/program", inferior_tty: "pts/7" },
+    "inferior_tty",
+  ],
+  ["start_gdb_session", { inferior_tty: "pts/7" }, "inferior_tty"],
+] as const)(
+  "refuses a relative local path for %s through the advertised MCP contract",
+  async (name, arguments_, field) => {
+    const { call } = await sharedMcp();
+    expect(parseMcpToolError(await call(name, arguments_)).error).toMatchObject(
+      {
+        code: "invalid_request",
+        details: {
+          operation: name,
+          issues: [
+            expect.objectContaining({
+              path: [field],
+              reason: "invalid_format",
+              expected: "regex",
+            }),
+          ],
+        },
+      },
+    );
+  },
+);
 
 const ignoredOptions = [
   { terminal: { columns: 80, row: 12 } },
@@ -137,7 +481,7 @@ captureTest(
         marker,
       ],
     };
-    const { call } = await connectLocalToolsMcp();
+    const { call } = await sharedMcp();
     const invalid = [
       ...ignoredOptions,
       ...["", "KEY=VALUE", "KEY\0VALUE", "REA_PROCESS_RUN_ID"].map((key) => ({
@@ -161,26 +505,20 @@ captureTest(
         }),
       ),
     ];
-    // Each CLI case is an independent process; running them concurrently keeps
-    // the suite well inside its deadline on slower CI runners.
-    await Promise.all(
-      invalid.map(async (options, index) => {
-        const request = { ...scenario, ...options };
-        expect(
-          (await call("capture_process_scenario", request)).isError,
-          JSON.stringify(options),
-        ).toBe(true);
-        const path = join(root, `scenario-${String(index)}.json`);
-        await writeFile(path, JSON.stringify(request));
-        await expect(
-          execute(process.execPath, [cli, "capture-process", path, "--json"]),
-          JSON.stringify(options),
-        ).rejects.toMatchObject({
-          code: 1,
-          stdout: expect.stringContaining("invalid_request"),
-        });
-      }),
-    );
+    for (const [index, options] of invalid.entries()) {
+      const request = { ...scenario, ...options };
+      expect(
+        (await call("capture_process_scenario", request)).isError,
+        JSON.stringify(options),
+      ).toBe(true);
+      const path = join(root, `scenario-${String(index)}.json`);
+      await writeFile(path, JSON.stringify(request));
+      const cliResult = await runSharedCli(["capture-process", path, "--json"]);
+      expect(cliResult, JSON.stringify(options)).toMatchObject({
+        exitCode: 1,
+        stdout: expect.stringContaining("invalid_request"),
+      });
+    }
     await expect(access(marker)).rejects.toMatchObject({ code: "ENOENT" });
     const missing = join(root, "missing-executable");
     const failed = await call("capture_process_scenario", {
@@ -188,28 +526,82 @@ captureTest(
     });
     expect(parseMcpToolError(failed)).toMatchObject({
       error: {
-        code: "process_capture_failed",
-        message: expect.stringContaining(missing),
-        details: { execution_failure: expect.stringContaining(missing) },
+        code: "invalid_request",
+        details: {
+          operation: "capture_process_scenario",
+          issues: [
+            {
+              path: ["executable"],
+              message: expect.stringContaining(`${missing} (ENOENT)`),
+            },
+          ],
+        },
       },
     });
     await writeFile(
       join(root, "scenario.json"),
       JSON.stringify({ executable: missing }),
     );
-    await expect(
-      execute(process.execPath, [
-        cli,
-        "capture-process",
-        join(root, "scenario.json"),
-        "--json",
-      ]),
-    ).rejects.toMatchObject({
-      code: 1,
-      stdout: expect.stringContaining(missing),
+    const executableCliFailure = await runCliExpectingInputError(
+      join(root, "scenario.json"),
+    );
+    expect(executableCliFailure).toMatchObject({
+      code: "invalid_request",
+      details: {
+        operation: "capture_process_scenario",
+        issues: [
+          {
+            path: ["executable"],
+            message: expect.stringContaining(`${missing} (ENOENT)`),
+          },
+        ],
+      },
+    });
+
+    const missingWorkingDirectory = join(root, "missing-working-directory");
+    const cwdFailure = await call("capture_process_scenario", {
+      executable: process.execPath,
+      working_directory: missingWorkingDirectory,
+    });
+    expect(parseMcpToolError(cwdFailure)).toMatchObject({
+      error: {
+        code: "invalid_request",
+        details: {
+          operation: "capture_process_scenario",
+          issues: [
+            {
+              path: ["working_directory"],
+              message: expect.stringContaining(
+                `${missingWorkingDirectory} (ENOENT)`,
+              ),
+            },
+          ],
+        },
+      },
+    });
+    const cwdScenario = join(root, "missing-working-directory.json");
+    await writeFile(
+      cwdScenario,
+      JSON.stringify({
+        executable: process.execPath,
+        working_directory: missingWorkingDirectory,
+      }),
+    );
+    expect(await runCliExpectingInputError(cwdScenario)).toMatchObject({
+      code: "invalid_request",
+      details: {
+        operation: "capture_process_scenario",
+        issues: [
+          {
+            path: ["working_directory"],
+            message: expect.stringContaining(
+              `${missingWorkingDirectory} (ENOENT)`,
+            ),
+          },
+        ],
+      },
     });
   },
-  60_000,
 );
 
 captureTest.each(["untruncated", "truncated"] as const)(
@@ -234,43 +626,45 @@ captureTest.each(["untruncated", "truncated"] as const)(
       limits: captureState === "truncated" ? { output_bytes: 128 } : {},
     });
     expect(captured.isError, JSON.stringify(captured)).not.toBe(true);
-    const capture = toolContract("capture_process_scenario").outputSchema.parse(
-      captured.structuredContent,
-    );
-    const source = capture;
-    if (captureState === "untruncated")
-      expect(
-        capture.normalized_result.frames.map((frame) => frame.data).join(""),
-      ).toContain("value ordinary-evidence caller-value");
-    else expect(capture.normalized_result.truncated).toBe(true);
-    const environment = await call("capture_process_scenario", {
-      executable: "/usr/bin/printenv",
-      arguments: ["1"],
-      environment: { "1": "numbered" },
-    });
-    const environmentEnvelope = toolContract(
-      "capture_process_scenario",
-    ).outputSchema.parse(environment.structuredContent);
-    const received = environmentEnvelope.normalized_result.frames
-      .map((frame) => frame.data)
-      .join("");
-    expect(received).toBe("numbered\r\n");
+    const source = captureOutput.parse(captured.structuredContent);
+    const capture = processCaptureResult(source);
+    if (captureState === "untruncated") {
+      expect(capture.frames.map((frame) => frame.data).join("")).toContain(
+        "value ordinary-evidence caller-value",
+      );
+      const environment = await call("capture_process_scenario", {
+        executable: "/usr/bin/printenv",
+        arguments: ["1"],
+        environment: { "1": "numbered" },
+      });
+      const environmentEnvelope = captureOutput.parse(
+        environment.structuredContent,
+      );
+      const received = processCaptureResult(environmentEnvelope)
+        .frames.map((frame) => frame.data)
+        .join("");
+      expect(received).toBe("numbered\r\n");
+    } else {
+      expect(capture.truncated).toBe(true);
+    }
     expect(await readFile(join(root, "state"), "utf8")).toBe("selected");
-    expect(capture.normalized_result.filesystem_effects).toEqual(
+    expect(capture.filesystem_effects).toEqual(
       expect.arrayContaining([expect.objectContaining({ status: "created" })]),
     );
-    expect(capture.normalized_result.cleanup).toMatchObject({
+    expect(capture.cleanup).toMatchObject({
       owned_process_group: "verified",
       temporary_root: "removed",
     });
-    const compared = await call("compare_process_captures", {
-      left: source,
-      right: source,
-    });
+    const retained = {
+      kind: "retained-evidence",
+      evidence_id: source.evidence_id,
+    } as const;
+    const pair = { left: retained, right: retained };
+    const compared = await call("compare_process_captures", pair);
     expect(compared.isError, JSON.stringify(compared)).not.toBe(true);
-    const comparison = toolContract(
-      "compare_process_captures",
-    ).outputSchema.parse(compared.structuredContent);
+    const comparison = processComparisonOutput.parse(
+      compared.structuredContent,
+    );
     expect(comparison.normalized_result).toMatchObject({
       status: "unknown",
       terminal: captureState === "truncated" ? "unknown" : "unchanged",
@@ -332,30 +726,29 @@ captureTest.each(["untruncated", "truncated"] as const)(
       },
     });
     const bundle = await call("get_evidence_bundle", {});
-    expect(
-      (await call("compare_process_captures", { left: source, right: source }))
-        .isError,
-    ).not.toBe(true);
+    expect((await call("compare_process_captures", pair)).isError).not.toBe(
+      true,
+    );
     expect((await call("get_evidence_bundle", {})).structuredContent).toEqual(
       bundle.structuredContent,
     );
     const path = join(root, "capture.json");
     await writeFile(path, JSON.stringify(source));
-    const cliComparison = await execute(process.execPath, [
-      cli,
+    const cliComparison = await runSharedCli([
       "compare-process-captures",
       path,
       path,
       "--json",
     ]);
-    expect(parseEvidence(JSON.parse(cliComparison.stdout))).toEqual(comparison);
+    expect(cliComparison.exitCode, cliComparison.stderr).toBe(0);
+    expect(parseEvidence(cliComparison.json)).toEqual(comparison);
   },
 );
 
 captureTest(
   "accepts NUL as actual terminal input while preserving capture defaults",
   async () => {
-    const { call } = await connectLocalToolsMcp();
+    const { call } = await sharedMcp();
     const response = await call("capture_process_scenario", {
       executable: process.execPath,
       arguments: [
@@ -365,18 +758,16 @@ captureTest(
       events: [{ type: "input", at_ms: 1000, data: "\0" }],
     });
     expect(response.isError, JSON.stringify(response)).not.toBe(true);
-    const capture = toolContract("capture_process_scenario").outputSchema.parse(
-      response.structuredContent,
+    const capture = processCaptureResult(response.structuredContent);
+    expect(capture.frames.map((frame) => frame.data).join("")).toContain(
+      "stdin-byte:0",
     );
-    expect(
-      capture.normalized_result.frames.map((frame) => frame.data).join(""),
-    ).toContain("stdin-byte:0");
-    expect(capture.normalized_result.manifest.scenario).toMatchObject({
+    expect(capture.manifest.scenario).toMatchObject({
       environment: {},
       filesystem_observation_paths: [],
       terminal: { columns: 80, rows: 24, scrollback: 1000 },
     });
-    expect(capture.normalized_result.interaction_events).toEqual(
+    expect(capture.interaction_events).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           type: "input",

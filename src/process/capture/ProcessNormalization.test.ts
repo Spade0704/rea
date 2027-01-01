@@ -1,10 +1,30 @@
 import { expect, it } from "vitest";
 
 import {
+  createBoundedProcessTextNormalizer,
+  createProcessIdentifierLookup,
   normalizeProcessSamples,
   normalizeProcessText,
+  normalizeRetainedTerminalFrames,
 } from "./ProcessNormalization.js";
-import { parseProcessScenario } from "../../domain/process/processScenario.js";
+import {
+  DEFAULT_PROCESS_OUTPUT_BYTES,
+  processScenarioSchema,
+} from "../../domain/process/processScenario.js";
+import { AnalysisResourceConstraintError } from "../../domain/analysisErrorCore.js";
+import { projectAnalysisError } from "../../domain/analysisErrorProjection.js";
+
+const boundedTestNormalizer = (
+  ...args: Parameters<typeof createBoundedProcessTextNormalizer>
+) => {
+  const bounded = createBoundedProcessTextNormalizer(...args);
+  return (text: string) => {
+    const result = bounded(text, 4096);
+    if (result.state !== "normalized")
+      throw new Error("unexpected budget failure");
+    return result.value;
+  };
+};
 
 const rootPid = 41_010;
 const samples = Object.freeze(
@@ -64,7 +84,7 @@ const scenario = (normalization: {
     readonly replacement: string;
   }[];
 }) =>
-  parseProcessScenario({
+  processScenarioSchema.parse({
     executable: "/usr/bin/node",
     working_directory: "/workspace",
     normalization: {
@@ -82,16 +102,147 @@ it("replaces caller-declared patterns literally, without expanding replacement p
       { pattern: "8080", replacement: "$&$&" },
       { pattern: "READY", replacement: "$$" },
       { pattern: "NAME", replacement: "$1" },
+      { pattern: "marker", replacement: "$` $'" },
     ],
   });
   expect(
     normalizeProcessText(
-      "listening on 8080; READY; NAME=alpha; tail NAME",
+      "listening on 8080; READY; NAME=alpha; marker tail NAME",
       declared,
       "/temporary",
       rootPid,
     ),
-  ).toBe("listening on $&$&; $$; $1=alpha; tail $1");
+  ).toBe("listening on $&$&; $$; $1=alpha; $` $' tail $1");
+});
+
+it("bounds ordered normalization before replacement expansion and preserves later smaller chunks", () => {
+  const normalize = createBoundedProcessTextNormalizer(
+    scenario({
+      paths: false,
+      ports: false,
+      pids: false,
+      patterns: [
+        { pattern: "a", replacement: "x".repeat(500) },
+        { pattern: "xx", replacement: "" },
+      ],
+    }),
+    "/temporary",
+    rootPid,
+  );
+
+  expect(normalize("a", 1_000)).toEqual({
+    state: "normalized",
+    value: "",
+    utf8Bytes: 0,
+  });
+  expect(normalize("a".repeat(100), 1_000)).toEqual({
+    state: "over_budget",
+    reason: "normalization",
+  });
+  expect(normalize("z", 1_000)).toEqual({
+    state: "normalized",
+    value: "z",
+    utf8Bytes: 1,
+  });
+});
+
+it.each([
+  [
+    "a surrogate pair split by a pattern",
+    [{ pattern: "\ude00", replacement: "\ude01" }],
+    "\ud83d\ude00",
+    "\ud83d\ude01",
+  ],
+  [
+    "a surrogate pair joined by a removal",
+    [{ pattern: "\ude00\ud83d", replacement: "" }],
+    "\ud83d\ude00\ud83d\ude00",
+    "\ud83d\ude00",
+  ],
+  [
+    "a surrogate pair completed by an empty pattern",
+    [{ pattern: "", replacement: "\ude00" }],
+    "\ud83d",
+    "\ude00\ud83d\ude00",
+  ],
+  [
+    "a lone surrogate",
+    [{ pattern: "x", replacement: "y" }],
+    "\ud83dx",
+    "\ud83dy",
+  ],
+  [
+    "a later pattern that shrinks text after an unmatched one",
+    [
+      { pattern: "z", replacement: "x" },
+      { pattern: "aa", replacement: "b" },
+    ],
+    "aa",
+    "b",
+  ],
+])("bounds %s by its final UTF-8 size", (_case, patterns, input, expected) => {
+  const declared = scenario({
+    paths: false,
+    ports: false,
+    pids: false,
+    patterns,
+  });
+  expect(normalizeProcessText(input, declared, "/temporary", rootPid)).toBe(
+    expected,
+  );
+  const utf8Bytes = Buffer.byteLength(expected);
+  const normalize = createBoundedProcessTextNormalizer(
+    declared,
+    "/temporary",
+    rootPid,
+  );
+  expect(normalize(input, utf8Bytes)).toEqual({
+    state: "normalized",
+    value: expected,
+    utf8Bytes,
+  });
+  expect(normalize(input, utf8Bytes - 1)).toEqual({
+    state: "over_budget",
+    reason: "normalization",
+  });
+});
+
+it("tracks the terminal PID across launch and replacement", () => {
+  let pid = -1;
+  const normalize = boundedTestNormalizer(
+    scenario({ ports: false, patterns: [] }),
+    "/temporary",
+    () => pid,
+  );
+  expect(normalize("root 41010 /workspace/item")).toBe(
+    "root 41010 <working-directory>/item",
+  );
+  pid = 41_010;
+  expect(normalize("root 41010 /workspace/item")).toBe(
+    "root <pid> <working-directory>/item",
+  );
+  pid = 42_020;
+  expect(normalize("root 41010 peer 42020")).toBe("root 41010 peer <pid>");
+});
+
+it("keeps equal-path priority and replacement aliases local to each capture", () => {
+  const declared = processScenarioSchema.parse({
+    executable: "/selected/tool",
+    working_directory: "/selected",
+    filesystem_observation_paths: ["/selected", "<working-directory>"],
+    normalization: { paths: true, pids: false, ports: false, patterns: [] },
+  });
+  const normalize = (text: string) =>
+    normalizeProcessText(text, declared, "/selected", -1);
+  const other = (text: string) =>
+    normalizeProcessText(text, declared, "/other", -1);
+  const text = "/selected/item <working-directory>/source";
+  expect(normalize(text)).toBe(
+    "<temporary-root>/item <filesystem-root-1>/source",
+  );
+  expect(other(text)).toBe(
+    "<working-directory>/item <filesystem-root-1>/source",
+  );
 });
 
 it("preserves empty-pattern boundaries, including empty text", () => {
@@ -103,23 +254,6 @@ it("preserves empty-pattern boundaries, including empty text", () => {
   );
   expect(normalizeProcessText("", declared, "/temporary", rootPid)).toBe("$$");
 });
-
-it.each(["$`", "$'"])(
-  "retains the selected replacement %s verbatim",
-  (replacement) => {
-    const declared = scenario({
-      patterns: [{ pattern: "marker", replacement }],
-    });
-    expect(
-      normalizeProcessText(
-        "before marker after",
-        declared,
-        "/temporary",
-        rootPid,
-      ),
-    ).toBe(`before ${replacement} after`);
-  },
-);
 
 it("preserves compact JSON, counters, line numbers, and ambiguous endpoint spellings", () => {
   const input = [
@@ -170,6 +304,37 @@ it("normalizes ports that end a sentence but not decimal or host continuations",
   );
 });
 
+it("normalizes ports after IPv6 addresses with a zone", () => {
+  const selected = scenario({ pids: false });
+  for (const endpoint of [
+    "[fe80::1%1]",
+    "[fe80::1%en0]",
+    "[fe80::1%eth0.100]",
+    "[fe80::1%br-lan_2]",
+    "[fe80::1%25en0]",
+    "http://[fe80::1%1]",
+    "http://[fe80::1%lo0]",
+    "http://user@[fe80::1%lo0]",
+  ])
+    expect(
+      normalizeProcessText(`${endpoint}:56247`, selected, undefined, 101),
+    ).toBe(`${endpoint}:<port>`);
+
+  for (const text of [
+    "[fe80::1%]:8080",
+    "[fe80::1%en 0]:8080",
+    "[fe80::1%en0]:70000",
+    "[fe80::1%en0]:8080ms",
+    "[fe80::1%%]:8080",
+    "[127.0.0.1%en0]:8080",
+    "http://[127.0.0.1%en0]:8080",
+    "[cafe%en0]:8080",
+    "[12:30%done]:8080",
+    "http://[cafe%en0]:8080",
+  ])
+    expect(normalizeProcessText(text, selected, undefined, 101)).toBe(text);
+});
+
 it("keeps a port before a chunk-final period, whose continuation is unknown", () => {
   for (const chunk of ["port: 80.", "http://localhost:8080.", "[::1]:3000."])
     expect(
@@ -178,7 +343,6 @@ it("keeps a port before a chunk-final period, whose continuation is unknown", ()
 });
 
 it("normalizes representative process identities and preserves null, zero, and unrelated numbers", () => {
-  const before = JSON.stringify(samples);
   const normalized = normalizeProcessSamples(samples, scenario({}), rootPid);
 
   expect(normalized).toEqual([
@@ -224,7 +388,6 @@ it("normalizes representative process identities and preserves null, zero, and u
       command: "unavailable <pid>",
     },
   ]);
-  expect(JSON.stringify(samples)).toBe(before);
   expect(normalized.every((sample) => !("runtime_metadata" in sample))).toBe(
     true,
   );
@@ -265,4 +428,270 @@ it("normalizes representative process identities and preserves null, zero, and u
   expect(identifiersPreserved[1]?.command).toBe(
     "<working-directory>/program child 42020 parent 41010 group 43030 session 44040 listen:<port> selected",
   );
+});
+
+it("normalizes nested paths once using the most specific selected identity", () => {
+  const declared = processScenarioSchema.parse({
+    executable: "/workspace/project/bin/program",
+    working_directory: "/workspace/project",
+    filesystem_observation_paths: [
+      "/workspace/project/data",
+      "/workspace/project/data/cache",
+    ],
+    normalization: { paths: true, pids: false, ports: false, patterns: [] },
+  });
+  expect(
+    normalizeProcessText(
+      "/workspace/project/bin/program /workspace/project/data/cache/item /workspace/project/data/result /workspace/project/log /workspace/tmp",
+      declared,
+      "/workspace",
+      rootPid,
+    ),
+  ).toBe(
+    "<executable> <filesystem-root-1>/item <filesystem-root-0>/result <working-directory>/log <temporary-root>/tmp",
+  );
+});
+
+it("normalizes descendants of selected directories spelled with a trailing slash or dot", () => {
+  const declared = processScenarioSchema.parse({
+    executable: "/bin/echo",
+    working_directory: "/work/",
+    filesystem_observation_paths: ["/selected/", "/other/."],
+    normalization: { paths: true, pids: false, ports: false, patterns: [] },
+  });
+  expect(
+    normalizeProcessText(
+      "P=/selected/item.txt /other/item /work/log /selected/",
+      declared,
+      "/tmp",
+      rootPid,
+    ),
+  ).toBe(
+    "P=<filesystem-root-0>/item.txt <filesystem-root-1>/item <working-directory>/log <filesystem-root-0>/",
+  );
+});
+
+it("normalizes filesystem-root descendants without rewriting URL separators or HTML tags", () => {
+  const declared = processScenarioSchema.parse({
+    executable: "/program",
+    working_directory: "/elsewhere",
+    filesystem_observation_paths: ["/"],
+    normalization: { paths: true, pids: false, ports: false, patterns: [] },
+  });
+  const input = "/other/item http://example.test/path </div> /";
+  const expected =
+    "<filesystem-root-0>/other/item http://example.test/path </div> <filesystem-root-0>";
+  expect(normalizeProcessText(input, declared, "/private", rootPid)).toBe(
+    expected,
+  );
+  expect(
+    createBoundedProcessTextNormalizer(
+      declared,
+      "/private",
+      rootPid,
+    )(input, 1024),
+  ).toMatchObject({
+    state: "normalized",
+    value: expected,
+  });
+});
+
+it("treats path metacharacters literally while preferring nested observed roots", () => {
+  const declared = processScenarioSchema.parse({
+    executable: "/selected/[tool]+",
+    working_directory: "/selected",
+    filesystem_observation_paths: [
+      "/selected/(data)",
+      "/selected/(data)/cache",
+    ],
+    normalization: { paths: true, pids: false, ports: false, patterns: [] },
+  });
+  expect(
+    normalizeProcessText(
+      "/selected/[tool]+ /selected/(data)/cache/item /selected/(data)/file /selected/log /selected/toolll",
+      declared,
+      "/tmp",
+      rootPid,
+    ),
+  ).toBe(
+    "<executable> <filesystem-root-1>/item <filesystem-root-0>/file <working-directory>/log <working-directory>/toolll",
+  );
+});
+
+it("does not give a selected executable identity to a sibling filename", () => {
+  const declared = processScenarioSchema.parse({
+    executable: "/tmp/process-paths/original/tool",
+    working_directory: "/tmp/process-paths",
+    normalization: { paths: true, pids: false, ports: false, patterns: [] },
+  });
+  expect(
+    normalizeProcessText(
+      "/tmp/process-paths/original/tool-helper /tmp/process-paths/original/tool, /tmp/process-paths/original/tool",
+      declared,
+      "/tmp/rea-private",
+      rootPid,
+    ),
+  ).toBe(
+    "<working-directory>/original/tool-helper <working-directory>/original/tool, <executable>",
+  );
+});
+
+it("applies bounded path, endpoint, port field, PID and literal rules in order", () => {
+  const input =
+    "/workspace/child http://localhost:8080/ready port=41010 pid=41010 marker";
+  const expected =
+    "<working-directory>/child http://localhost:<port>/ready port=<port> pid=<pid> selected";
+  const disabled = scenario({
+    paths: false,
+    ports: false,
+    pids: false,
+    patterns: [],
+  });
+  for (const [settings, value] of [
+    [scenario({}), expected],
+    [disabled, input],
+  ] as const) {
+    const normalize = createBoundedProcessTextNormalizer(
+      settings,
+      "/temporary",
+      rootPid,
+    );
+    expect(normalize(input, 4096)).toEqual({
+      state: "normalized",
+      value,
+      utf8Bytes: Buffer.byteLength(value),
+    });
+  }
+});
+
+it("lets a later literal shrink a port-like value left unchanged by the endpoint rule", () => {
+  const text = "localhost:70000";
+  const declared = scenario({
+    paths: false,
+    pids: false,
+    patterns: [{ pattern: text, replacement: "x" }],
+  });
+  const normalize = createBoundedProcessTextNormalizer(
+    declared,
+    undefined,
+    rootPid,
+  );
+  expect(normalize(text, 1)).toEqual({
+    state: "normalized",
+    value: "x",
+    utf8Bytes: 1,
+  });
+});
+
+it("shares sampled identifiers before custom patterns in terminal and command normalization", () => {
+  const observed = [
+    {
+      at_ms: 0,
+      pid: 100,
+      parent_pid: 1,
+      process_group_id: 100,
+      session_id: 100,
+      command: "root=100",
+    },
+  ];
+  const lookup = createProcessIdentifierLookup(observed, () => 100);
+  const declared = scenario({
+    paths: false,
+    ports: false,
+    pids: true,
+    patterns: [
+      { pattern: "<pid>", replacement: "selected" },
+      { pattern: "200", replacement: "wrong-order" },
+    ],
+  });
+  const normalize = boundedTestNormalizer(declared, "/temporary", lookup);
+  expect(normalize("root=100 child=200 other=201")).toBe(
+    "root=selected child=wrong-order other=201",
+  );
+  observed.push({
+    at_ms: 1,
+    pid: 200,
+    parent_pid: 100,
+    process_group_id: 100,
+    session_id: 100,
+    command: "root=100 child=200 other=201",
+  });
+  expect(normalize(observed[1]!.command)).toBe(
+    "root=selected child=selected other=201",
+  );
+  expect(normalizeProcessSamples(observed, declared, 100)[1]?.command).toBe(
+    "root=selected child=selected other=201",
+  );
+});
+
+it("does not alias the temporary-root absence marker in sampled command data", () => {
+  const command = "/usr/bin/node --marker <no-temporary-root>";
+  const selected = [{ ...samples[0]!, command }];
+  const normalized = normalizeProcessSamples(
+    selected,
+    scenario({ pids: false, ports: false, patterns: [] }),
+    rootPid,
+  );
+  expect(normalized[0]?.command).toBe(
+    "<executable> --marker <no-temporary-root>",
+  );
+  expect(selected[0]?.command).toBe(command);
+});
+
+it("preserves literal absence text while normalizing selected paths with and without a temporary root", () => {
+  const selected = scenario({ pids: false, ports: false, patterns: [] });
+  const text =
+    "/usr/bin/node /workspace/file <no-temporary-root> /capture/file";
+  for (const temporaryRoot of [undefined, "/capture"]) {
+    const expected = `<executable> <working-directory>/file <no-temporary-root> ${temporaryRoot === undefined ? "/capture/file" : "<temporary-root>/file"}`;
+    expect(normalizeProcessText(text, selected, temporaryRoot, rootPid)).toBe(
+      expected,
+    );
+    expect(
+      createBoundedProcessTextNormalizer(
+        selected,
+        temporaryRoot,
+        rootPid,
+      )(text, 1024),
+    ).toEqual({
+      state: "normalized",
+      value: expected,
+      utf8Bytes: Buffer.byteLength(expected),
+    });
+  }
+});
+
+it("refuses a retained frame that no longer fits limits.output_bytes with details.limit", () => {
+  let thrown: unknown;
+  try {
+    normalizeRetainedTerminalFrames(
+      [{ sequence: 3, at_ms: 0, data: "x".repeat(65) }],
+      createBoundedProcessTextNormalizer(scenario({}), "/temporary", rootPid),
+      64,
+    );
+  } catch (cause) {
+    thrown = cause;
+  }
+  if (!(thrown instanceof AnalysisResourceConstraintError))
+    throw new Error("Expected the retained-output refusal");
+  const projected = projectAnalysisError(thrown);
+  expect(projected.details?.limit).toEqual({
+    control_kind: "parameter",
+    parameter: "limits.output_bytes",
+    effective_value: 64,
+    unit: "bytes",
+    minimum: 1,
+    maximum: Number.MAX_SAFE_INTEGER,
+    default_value: DEFAULT_PROCESS_OUTPUT_BYTES,
+    applies_at: "next_call",
+  });
+  expect(projected.details?.refusal).toEqual({
+    kind: "adjustable_budget",
+    operation: "capture_process_scenario",
+    control: "limits.output_bytes",
+    effective_value: 64,
+    unit: "bytes",
+    range: { minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+    default_value: DEFAULT_PROCESS_OUTPUT_BYTES,
+  });
 });

@@ -1,32 +1,38 @@
+import { withVerifierCleanup } from "../../lib/verifier-cleanup.mjs";
+import {
+  VerifierFixture,
+  onceConfirmed,
+  withVerifierFixture,
+} from "../../lib/verifier-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { realpath, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { Client } from "@modelcontextprotocol/client";
-import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
+import { completeEvidenceClient } from "../../lib/complete-evidence.mjs";
+import { createOwnedMcpStdioTransport } from "../../lib/owned-mcp-stdio.mjs";
 
 const execute = promisify(execFile);
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const root = await realpath(await mkdtemp(join(tmpdir(), "rea-inspector-")));
+const rootFixture = await VerifierFixture.open({
+  prefix: "rea-inspector-",
+  private: false,
+});
+const root = rootFixture.path;
 const environment = {
   ...process.env,
 };
-const client = new Client({
-  name: "rea-inspector-conformance",
-  version: "1.0.0",
-});
-const transport = new StdioClientTransport({
-  command: process.execPath,
-  args: ["scripts/rea.mjs", "mcp"],
-  cwd: repository,
-  env: environment,
-  stderr: "pipe",
-});
+const client = completeEvidenceClient(
+  new Client({
+    name: "rea-inspector-conformance",
+    version: "1.0.0",
+  }),
+);
 const names = [
   "node-target.mjs",
   "plain.cjs",
@@ -38,7 +44,18 @@ const names = [
   ...(process.platform === "win32" ? [] : ['with"quote.cjs']),
 ];
 
-try {
+await withVerifierFixture(rootFixture, async () => {
+  const transport = await createOwnedMcpStdioTransport({
+    command: process.execPath,
+    arguments: ["scripts/rea.mjs", "mcp"],
+    cwd: repository,
+    env: environment,
+    hostEnvironment: getDefaultEnvironment(),
+    expectedCommand: null,
+    sweepTokenOwnedProcesses: true,
+  });
+  rootFixture.releaseAfter(() => client.close());
+  rootFixture.releaseAfter(() => transport.close());
   await client.connect(transport);
   for (const name of names) {
     const targetPath =
@@ -54,19 +71,15 @@ try {
         stdio: ["ignore", "ignore", "pipe"],
       },
     );
-    try {
-      await verifyTarget(child, targetPath, name);
-    } finally {
-      await terminate(child);
-    }
+    const stop = rootFixture.releaseAfter(
+      onceConfirmed(() => terminate(child)),
+    );
+    await withVerifierCleanup(
+      () => verifyTarget(child, targetPath, name),
+      [stop],
+    );
   }
-} finally {
-  try {
-    await client.close();
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-}
+});
 
 async function verifyTarget(child, targetPath, name) {
   const socket = new URL(await inspectorUrl(child));
@@ -77,8 +90,8 @@ async function verifyTarget(child, targetPath, name) {
   assert.equal(discovery.length, 1);
   const raw = discovery[0];
   assert.equal(typeof raw.id, "string");
-  // Independent oracle: the fixture owns the pathname, and Node's discovery
-  // serialization loses quotes/backslashes. Never decode underscores into it.
+  const expectedAttached =
+    typeof raw.attached === "boolean" ? raw.attached : null;
   const unresolved = process.platform === "win32" || /[_"\\]/u.test(targetPath);
   const expectedLocation = unresolved
     ? {
@@ -96,6 +109,7 @@ async function verifyTarget(child, targetPath, name) {
   const inventory = listed.normalized_result;
   assert.equal(inventory.targets.length, 1);
   assert.equal(inventory.targets[0].target_id, raw.id);
+  assert.equal(inventory.targets[0].attached, expectedAttached);
   assert.deepEqual(inventory.targets[0].location, expectedLocation);
   assert.equal(inventory.excluded.unsupported_location, 0);
   const mcpList = await runMcp("list_javascript_runtime_targets", {
@@ -122,7 +136,13 @@ async function verifyTarget(child, targetPath, name) {
     observation_ms: 100,
   });
   for (const result of [observed.normalized_result, mcpObservation])
-    verifyObservation(result, raw.id, expectedLocation, targetPath);
+    verifyObservation(
+      result,
+      raw.id,
+      expectedLocation,
+      targetPath,
+      expectedAttached,
+    );
   assert.deepEqual(mcpObservation.target, observed.normalized_result.target);
   process.stdout.write(
     `${JSON.stringify({
@@ -133,6 +153,7 @@ async function verifyTarget(child, targetPath, name) {
       target_id: raw.id,
       discovery_url: raw.url,
       target_location: expectedLocation,
+      attached: inventory.targets[0].attached,
       cli_scripts: observed.normalized_result.scripts.items.length,
       mcp_scripts: mcpObservation.scripts.items.length,
       listed_evidence_id: listed.evidence_id,
@@ -141,9 +162,16 @@ async function verifyTarget(child, targetPath, name) {
   );
 }
 
-function verifyObservation(result, targetId, expectedLocation, targetPath) {
+function verifyObservation(
+  result,
+  targetId,
+  expectedLocation,
+  targetPath,
+  expectedAttached,
+) {
   assert.equal(result.target.target_id, targetId);
   assert.equal(result.target.runtime_kind, "node");
+  assert.equal(result.target.attached, expectedAttached);
   assert.deepEqual(result.target.location, expectedLocation);
   assert.equal(result.capture.truncated, false);
   assert.ok(Array.isArray(result.directly_observed));
@@ -175,15 +203,37 @@ async function runMcp(name, arguments_) {
 }
 
 async function inspectorUrl(process_) {
-  let captured = "";
-  for await (const chunk of process_.stderr) {
-    captured += chunk.toString("utf8");
-    const match = /Debugger listening on (ws:\/\/[^\s]+)/u.exec(captured);
-    if (match?.[1] !== undefined) return match[1];
-    if (captured.length > 64 * 1_024)
-      throw new Error("Inspector startup output exceeded its bound");
-  }
-  throw new Error("Node exited before reporting its Inspector URL");
+  return new Promise((resolveUrl, rejectUrl) => {
+    let captured = "";
+    const timer = setTimeout(
+      () =>
+        finish(new Error("Inspector startup exceeded its 10000ms deadline")),
+      10_000,
+    );
+    const finish = (error, url) => {
+      clearTimeout(timer);
+      process_.stderr.off("data", onData);
+      process_.stderr.off("end", onEnd);
+      process_.stderr.off("error", onError);
+      process_.off("error", onError);
+      if (error !== undefined) rejectUrl(error);
+      else resolveUrl(url);
+    };
+    const onData = (chunk) => {
+      captured += chunk.toString("utf8");
+      const match = /Debugger listening on (ws:\/\/[^\s]+)/u.exec(captured);
+      if (match?.[1] !== undefined) finish(undefined, match[1]);
+      else if (captured.length > 64 * 1_024)
+        finish(new Error("Inspector startup output exceeded its bound"));
+    };
+    const onEnd = () =>
+      finish(new Error("Node exited before reporting its Inspector URL"));
+    const onError = (error) => finish(error);
+    process_.stderr.on("data", onData);
+    process_.stderr.once("end", onEnd);
+    process_.stderr.once("error", onError);
+    process_.once("error", onError);
+  });
 }
 
 async function runCli(arguments_) {
@@ -219,7 +269,14 @@ async function terminate(process_) {
     )
       return;
     process_.kill("SIGKILL");
-    await exited;
+    clearTimeout(timer);
+    const killed = await Promise.race([
+      exited.then(() => true),
+      new Promise((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout(false), 2_000);
+      }),
+    ]);
+    assert.equal(killed, true, "Inspector fixture did not exit after SIGKILL");
   } finally {
     clearTimeout(timer);
   }

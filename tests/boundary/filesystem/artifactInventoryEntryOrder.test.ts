@@ -6,10 +6,10 @@ import { describe, expect, it } from "vitest";
 
 import { inventoryArtifact } from "../../fixtures/artifactInventory.js";
 import {
-  artifactOccurrenceAt,
   artifactParentPaths,
   writeOrderedZip,
 } from "../../fixtures/artifactEntryOrder.js";
+import { artifactOccurrenceAt } from "../../fixtures/artifactEvidence.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 
 const permutations = [
@@ -72,7 +72,6 @@ describe("artifact inventory entry order", () => {
   it("resolves deep ZIP members without inventing missing directories", async () => {
     const root = await createTestTempDirectory("rea-deep-archive-parent-");
     const archive = join(root, "deep.zip");
-    // Fits the ZIP filename field while exceeding the formerly expensive depth.
     const members = ["data.txt", "second.txt", "third.bin"].map(
       (name) => `observed/${"d/".repeat(30_000)}${name}`,
     );
@@ -129,6 +128,7 @@ describe("entry-order validation and reader controls", () => {
     ["pkg/data.txt", "pkg/data.txt/"],
     ["pkg/data.txt/", "pkg/data.txt"],
     ["pkg/data.txt", "pkg"],
+    ["pkg", "pkg/data.txt"],
     ["../escape.txt"],
   ])("keeps invalid/colliding paths rejected for %j", async (...entries) => {
     const root = await createTestTempDirectory("rea-entry-order-invalid-");
@@ -155,6 +155,27 @@ describe("entry-order validation and reader controls", () => {
       expect(artifactParentPaths(await inventoryArtifact(archive))).toEqual(
         parents,
       );
+    }
+  });
+
+  it("retains case-distinct file prefixes without inventing a directory", async () => {
+    const root = await createTestTempDirectory("rea-entry-order-case-prefix-");
+    const archive = join(root, "case-prefix.zip");
+    for (const entries of [
+      ["Foo", "foo/bar"],
+      ["foo/bar", "Foo"],
+    ]) {
+      await writeOrderedZip(archive, entries);
+      const inventory = await inventoryArtifact(archive);
+      expect(artifactParentPaths(inventory)).toEqual({
+        ".": null,
+        Foo: ".",
+        "foo/bar": ".",
+      });
+      for (const path of entries)
+        expect(artifactOccurrenceAt(inventory, path).hash_status).toBe(
+          "verified",
+        );
     }
   });
 

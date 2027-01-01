@@ -1,11 +1,12 @@
-import { Client } from "@modelcontextprotocol/client";
-import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { canonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
+import { INLINE_EVIDENCE_MCP_ENVIRONMENT } from "../../../scripts/lib/mcp-verification-environment.mjs";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { expect, onTestFinished } from "vitest";
+import { join } from "node:path";
+import { expect } from "vitest";
 
 import { toolContract } from "../../../src/contracts/toolContracts.js";
+import { connectLocalToolsMcp } from "../../fixtures/localToolsMcp.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest, type TestCli } from "../../support/cli/cliFixture.js";
@@ -29,60 +30,31 @@ const runJson = async (
   root: string,
   command: string,
   input: unknown,
+  evidenceBundle?: string,
 ) => {
   const path = join(root, "request.json");
   await writeFile(path, JSON.stringify(input));
-  return cli.run({
-    arguments: [command, path, "--json"],
+  const run = cli.run.bind(cli);
+  return run({
+    arguments: [
+      command,
+      path,
+      "--json",
+      ...(evidenceBundle === undefined
+        ? []
+        : ["--evidence-bundle", evidenceBundle]),
+    ],
     cwd: root,
-    environment: { REA_LOG_LEVEL: "silent" },
-  });
-};
-const connectMcp = async (root: string) => {
-  const client = new Client({
-    name: "application-input-identities",
-    version: "1",
-  });
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [resolve("scripts/rea.mjs"), "mcp"],
-    cwd: root,
-    env: {
-      PATH: process.env.PATH ?? "",
-      HOME: root,
-      XDG_CONFIG_HOME: join(root, "config"),
-      XDG_CACHE_HOME: join(root, "cache"),
+    environment: {
       REA_LOG_LEVEL: "silent",
     },
   });
-  onTestFinished(async () => {
-    try {
-      await client.close();
-    } finally {
-      await transport.close();
-    }
-  });
-  await client.connect(transport);
-  const tools = new Map(
-    (await client.listTools()).tools.map((tool) => [tool.name, tool]),
-  );
-  const call = (name: string, arguments_: Record<string, unknown> = {}) => {
-    const definition = tools.get(name);
-    if (definition === undefined)
-      throw new Error(`Missing advertised tool ${name}`);
-    return client.callTool(
-      { name, arguments: arguments_ },
-      { toolDefinition: definition },
-    );
-  };
-  return { client, tools, call };
 };
-
 type Application = ReturnType<typeof analyzeContract.outputSchema.parse>;
 type WorkflowContext = {
   cli: TestCli;
   root: string;
-  call: Awaited<ReturnType<typeof connectMcp>>["call"];
+  call: Awaited<ReturnType<typeof connectLocalToolsMcp>>["call"];
   application: Application;
   other: Application;
   reference: { kind: string; evidence_id: string };
@@ -144,39 +116,42 @@ const checkNativeObservationIdentities = async ({
   reference,
   otherReference,
 }: WorkflowContext) => {
-  for (const side of [
-    "left_native_observations",
-    "right_native_observations",
-  ] as const) {
-    const input = {
-      left: application,
-      right: other,
-      [side]: [application, application],
-    };
-    const response = await call("compare_application_versions", {
-      ...input,
-      left: reference,
-      right: otherReference,
+  const input = {
+    left: application,
+    right: other,
+    left_native_observations: [application, application],
+    right_native_observations: [other, other],
+  };
+  const response = await call("compare_application_versions", {
+    ...input,
+    left: reference,
+    right: otherReference,
+  });
+  expect(response.isError).toBe(true);
+  const mcpError = parseMcpToolError(response).error;
+  const invalid = await runJson(
+    cli,
+    root,
+    "compare-application-versions",
+    input,
+  );
+  expect(invalid.exitCode).toBe(1);
+  const issues = ["left_native_observations", "right_native_observations"].map(
+    (side) =>
+      expect.objectContaining({
+        path: [side],
+        reason: "invalid_value",
+        message: expect.stringContaining("Native observations must be unique"),
+      }),
+  );
+  for (const error of [mcpError, invalid.json]) {
+    expect(error).toMatchObject({
+      code: "invalid_request",
+      details: { issues: expect.arrayContaining(issues) },
     });
-    expect(response.isError).toBe(true);
-    expectInputFailure(
-      parseMcpToolError(response).error,
-      side,
-      "Native observations must be unique",
-    );
-    const invalid = await runJson(
-      cli,
-      root,
-      "compare-application-versions",
-      input,
-    );
-    expect(invalid.exitCode).toBe(1);
-    expectInputFailure(
-      invalid.json,
-      side,
-      "Native observations must be unique",
-    );
+    expect(error).toHaveProperty("details.issues.length", issues.length);
   }
+
   const traceInput = {
     application,
     seed,
@@ -206,6 +181,102 @@ const checkNativeObservationIdentities = async ({
   );
 };
 
+const checkMalformedEvidenceBeforeIdentities = async ({
+  cli,
+  root,
+  call,
+  application,
+}: WorkflowContext) => {
+  const malformed = {
+    ...application,
+    provider: { ...application.provider, name: 3 },
+  };
+  const tampered = { ...application, confidence: "observed" };
+  for (const [name, command, input, reason] of [
+    [
+      "compare_application_versions",
+      "compare-application-versions",
+      { left: application, right: malformed },
+      "provider.name",
+    ],
+    [
+      "compare_javascript_export_shapes",
+      "compare-javascript-export-shapes",
+      { left: application, right: malformed, ...selectors },
+      "provider.name",
+    ],
+    [
+      "compare_javascript_export_shapes",
+      "compare-javascript-export-shapes",
+      { left: application, right: tampered, ...selectors },
+      "semantic identifier",
+    ],
+    [
+      "trace_application_feature",
+      "trace-application-feature",
+      { application, seed, native_observations: [malformed, application] },
+      "provider.name",
+    ],
+    [
+      "compare_application_versions",
+      "compare-application-versions",
+      { left: application, right: tampered },
+      "semantic identifier",
+    ],
+    [
+      "trace_application_feature",
+      "trace-application-feature",
+      { application: tampered, seed },
+      "semantic identifier",
+    ],
+  ] as const) {
+    const rejected = await runJson(cli, root, command, input);
+    expect(rejected.exitCode).toBe(1);
+    expect(rejected.json).toMatchObject({
+      code: "evidence_integrity_mismatch",
+      retryable: false,
+      details: { reason: expect.stringContaining(reason) },
+    });
+    if (reason === "semantic identifier") {
+      const mcp = await call(name, input);
+      expect(mcp.isError).toBe(true);
+      expect(parseMcpToolError(mcp).error).toMatchObject({
+        code: "evidence_integrity_mismatch",
+        retryable: false,
+        details: { reason: expect.stringContaining(reason) },
+      });
+    }
+  }
+  const missingLeft = {
+    kind: "retained-evidence",
+    evidence_id: `ev_${"a".repeat(64)}`,
+  };
+  const missingRight = {
+    kind: "retained-evidence",
+    evidence_id: `ev_${"b".repeat(64)}`,
+  };
+  for (const [command, extra] of [
+    ["compare-application-versions", {}],
+    ["compare-javascript-export-shapes", selectors],
+  ] as const) {
+    for (const [left, right, evidenceId] of [
+      [malformed, missingRight, missingRight.evidence_id],
+      [missingLeft, missingRight, missingLeft.evidence_id],
+    ] as const) {
+      const rejected = await runJson(cli, root, command, {
+        left,
+        right,
+        ...extra,
+      });
+      expect(rejected.exitCode).toBe(1);
+      expect(rejected.json).toMatchObject({
+        code: "invalid_request",
+        details: { evidence_id: evidenceId, reason: "missing" },
+      });
+    }
+  }
+};
+
 cliTest(
   "preserves workflow identity validation through CLI and inline, retained and mixed MCP inputs",
   async ({ cli }) => {
@@ -224,12 +295,17 @@ cliTest(
       join(right, "main.mjs"),
       "export function get() { return { observed: 2 }; }\n",
     );
-    const { client, tools, call } = await connectMcp(root);
+    const { client, call } = await connectLocalToolsMcp(
+      INLINE_EVIDENCE_MCP_ENVIRONMENT,
+    );
+    const { tools } = await client.listTools();
     const first = await call("analyze_javascript_application", {
+      detail: "complete",
       input_path: left,
       format: "directory",
     });
     const second = await call("analyze_javascript_application", {
+      detail: "complete",
       input_path: right,
       format: "directory",
     });
@@ -253,11 +329,12 @@ cliTest(
       "compare_javascript_export_shapes",
       "trace_application_feature",
     ]) {
-      const definition = tools.get(name);
-      if (definition?.outputSchema === undefined)
-        throw new Error("Missing workflow schema");
+      const definition = tools.find((tool) => tool.name === name);
+      if (definition === undefined) throw new Error("Missing workflow schema");
       expect(ajv.validateSchema(definition.inputSchema)).toBe(true);
-      const { $schema, ...outputKeywords } = definition.outputSchema;
+      const { $schema, ...outputKeywords } = canonicalOutputSchema(
+        definition.name,
+      );
       expect(
         ajv.validateSchema(
           $schema === undefined
@@ -277,6 +354,7 @@ cliTest(
     };
     await checkComparisonIdentities(context);
     await checkNativeObservationIdentities(context);
+    await checkMalformedEvidenceBeforeIdentities(context);
     const compared = await call("compare_application_versions", {
       left: reference,
       right: otherReference,
@@ -294,6 +372,18 @@ cliTest(
     });
     expect(cliResult.exitCode, cliResult.stdout).toBe(0);
     expect(compareContract.outputSchema.parse(cliResult.json)).toEqual(result);
+    const bundlePath = join(root, "retained-workflow-evidence.json");
+    const exported = await call("export_evidence_bundle", { path: bundlePath });
+    expect(exported.isError).not.toBe(true);
+    const portable = await runJson(
+      cli,
+      root,
+      "compare-application-versions",
+      { left: reference, right: otherReference },
+      bundlePath,
+    );
+    expect(portable.exitCode, portable.stdout).toBe(0);
+    expect(compareContract.outputSchema.parse(portable.json)).toEqual(result);
     expect(
       (
         await call("compare_javascript_export_shapes", {
@@ -312,7 +402,7 @@ cliTest(
       ).isError,
     ).not.toBe(true);
     await client.ping();
-    expect((await call("close_binary")).isError).not.toBe(true);
+    expect((await call("close_binary", {})).isError).not.toBe(true);
     await client.ping();
   },
 );

@@ -1,14 +1,22 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { normalizedResult } from "../../support/cli/cliResult.js";
+import { afterEach, describe, expect } from "vitest";
 
-import { runCliJson as runCli } from "../../fixtures/cliJsonProcess.js";
+import { join } from "node:path";
+
+import { cliTest, type TestCli } from "../../support/cli/cliFixture.js";
+import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { DEFAULT_BROWSER_SCENARIO_CAPTURE_LIMITS } from "../../../src/domain/browserScenarioCaptureLimits.js";
+import { isRecord } from "../../../src/kernel/isRecord.js";
+import { BROWSER_STORAGE_FINGERPRINT_VERSION } from "../../../src/domain/browserScenarioCaptureValues.js";
 import {
   startFakeCdpBrowser,
   type FakeCdpBrowser,
   type FakeOptions,
 } from "../../fixtures/fakeCdpBrowser.js";
+import { startRuntimeBrowser } from "../../fixtures/webRuntime.js";
+// distinct-adapter: CLI checks one-shot Evidence bundle gating for inspect-web-page and observe-web-execution, unresolved retained capture refusal, source-map declaration omission comparison, socket attach redaction and malformed scenario diagnostics. MCP boundary checks response header facts and Link context advertisement, close and failed cleanup retries, CLI-equivalent discovery/inspection contracts and redacted socket endpoint reconciliation.
 
 const browsers: FakeCdpBrowser[] = [];
-const INTEGRATION_TEST_TIMEOUT_MS = 60_000;
 
 const partialScriptEvents: FakeOptions["commandEvents"] = (
   { method },
@@ -32,9 +40,203 @@ afterEach(async () => {
   await Promise.all(browsers.splice(0).map(async (browser) => browser.close()));
 });
 
-it(
+cliTest(
+  "delivers an inspect-web-page summary only with its Evidence bundle",
+  async ({ cli }) => {
+    const browser = await startFakeCdpBrowser({});
+    browsers.push(browser);
+    const run = (extra: readonly string[]) =>
+      cli.run({
+        arguments: [
+          "inspect-web-page",
+          browser.endpoint,
+          "allowed-page",
+          "--observation-ms",
+          "0",
+          "--allowed-origins",
+          browser.allowedOrigin,
+          ...extra,
+          "--json",
+        ],
+        environment: process.env,
+      });
+    const complete = await run([]);
+    expect(complete.exitCode, complete.stderr).toBe(0);
+    expect(complete.json).toMatchObject({ operation: "inspect_web_page" });
+
+    const unbundled = await run(["--detail", "summary"]);
+    expect(unbundled.exitCode).not.toBe(0);
+
+    const directory = await createTestTempDirectory("rea-web-page-summary-");
+    const bundle = join(directory, "bundle.json");
+    const summary = await run([
+      "--detail",
+      "summary",
+      "--evidence_output",
+      bundle,
+    ]);
+    expect(summary.exitCode, summary.stderr).toBe(0);
+    expect(summary.json).toMatchObject({
+      summary: {
+        operation: "inspect_analysis_view",
+        normalized_result: {
+          kind: "summary",
+          parent_operation: "inspect_web_page",
+        },
+      },
+    });
+  },
+);
+
+cliTest(
+  "delivers an observe-web-execution summary only with its Evidence bundle",
+  async ({ cli }) => {
+    const browser = await startRuntimeBrowser();
+    browsers.push(browser);
+    const run = (extra: readonly string[]) =>
+      cli.run({
+        arguments: [
+          "observe-web-execution",
+          browser.endpoint,
+          "allowed-page",
+          "--observation-ms",
+          "5",
+          ...extra,
+          "--json",
+        ],
+        environment: process.env,
+      });
+    const complete = await run([]);
+    expect(complete.exitCode, complete.stderr).toBe(0);
+    expect(complete.json).toMatchObject({ operation: "observe_web_execution" });
+
+    const unbundled = await run(["--detail", "summary"]);
+    expect(unbundled.exitCode).not.toBe(0);
+
+    const directory = await createTestTempDirectory("rea-web-execution-");
+    const summary = await run([
+      "--detail",
+      "summary",
+      "--evidence_output",
+      join(directory, "bundle.json"),
+    ]);
+    expect(summary.exitCode, summary.stderr).toBe(0);
+    expect(summary.json).toMatchObject({
+      summary: {
+        operation: "inspect_analysis_view",
+        normalized_result: {
+          kind: "summary",
+          parent_operation: "observe_web_execution",
+          summary: { counts: { functions: 2, executed_functions: 1 } },
+        },
+      },
+    });
+  },
+);
+
+cliTest(
+  "refuses a retained capture reference the one-shot CLI cannot resolve",
+  async ({ cli }) => {
+    const id = `ev_${"0".repeat(64)}`;
+    const side = JSON.stringify({
+      inspection: { kind: "retained-evidence", evidence_id: id },
+    });
+    const refused = await cli.run({
+      arguments: ["compare-web-captures", side, side, "--json"],
+      environment: process.env,
+    });
+    expect(refused.exitCode).not.toBe(0);
+    expect(refused.stdout + refused.stderr).toContain(id);
+  },
+);
+
+cliTest(
+  "compares source-map declaration omissions through the public CLI",
+  async ({ cli }) => {
+    const cdn = "https://cdn.example.test";
+    const browser = await startFakeCdpBrowser({
+      commandEvents: ({ method }, origin) =>
+        method === "Debugger.enable"
+          ? [
+              {
+                method: "Debugger.scriptParsed",
+                sessionId: "session-1",
+                params: {
+                  scriptId: "map-script",
+                  url: `${origin}/app.js`,
+                  hash: "a".repeat(64),
+                  length: 10,
+                  isModule: false,
+                  scriptLanguage: "JavaScript",
+                  sourceMapURL: `${cdn}/app.map`,
+                },
+              },
+            ]
+          : undefined,
+    });
+    browsers.push(browser);
+    const inspect = async (broad: boolean) => {
+      const result = await cli.run({
+        arguments: [
+          "inspect-web-page",
+          browser.endpoint,
+          "allowed-page",
+          "--observation-ms",
+          "0",
+          "--allowed-origins",
+          browser.allowedOrigin,
+          ...(broad ? ["--allowed-origins", cdn] : []),
+          "--json",
+        ],
+        environment: process.env,
+      });
+      expect(result.exitCode, result.stderr).toBe(0);
+      return normalizedResult(result.json);
+    };
+    const known = await inspect(true);
+    const omitted = await inspect(false);
+    expect(known).toMatchObject({
+      scripts: {
+        items: [expect.objectContaining({ source_map_url: `${cdn}/app.map` })],
+      },
+    });
+    expect(omitted).toMatchObject({
+      scripts: { items: [expect.objectContaining({ source_map_url: null })] },
+      completeness: {
+        excluded: expect.arrayContaining([
+          expect.objectContaining({
+            section: "source_maps",
+            reason: "disallowed_origin",
+          }),
+        ]),
+      },
+    });
+    for (const [before, after] of [
+      [known, omitted],
+      [omitted, known],
+      [omitted, omitted],
+    ] as const) {
+      const result = await cli.run({
+        arguments: [
+          "compare-web-captures",
+          JSON.stringify({ inspection: before }),
+          JSON.stringify({ inspection: after }),
+          "--json",
+        ],
+      });
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.json).toMatchObject({
+        normalized_result: {
+          dimensions: { scripts: { status: "unknown", total_changes: 0 } },
+        },
+      });
+    }
+  },
+);
+
+cliTest(
   "browser CLI parity returns the same Evidence discovery and inspection contracts",
-  async () => {
+  async ({ cli }) => {
     const browser = await startFakeCdpBrowser({
       sessionTimeline: "same_origin",
       webMcpTools: true,
@@ -43,10 +245,13 @@ it(
       eventsBeforeReply: ["Network.enable"],
     });
     browsers.push(browser);
-    const listed = await runCli(
-      ["list-browser-targets", browser.endpoint, "--json"],
-      process.env,
-    );
+    const listedInvocation = await cli.run({
+      arguments: ["list-browser-targets", browser.endpoint, "--json"],
+      environment: process.env,
+    });
+    expect(listedInvocation.exitCode, listedInvocation.stderr).toBe(0);
+    expect(listedInvocation.signal).toBeNull();
+    const listed = listedInvocation.json;
     expect(listed).toMatchObject({
       operation: "list_browser_targets",
       provider: { id: "rea-cdp-browser" },
@@ -57,8 +262,8 @@ it(
         ]),
       },
     });
-    const inspected = await runCli(
-      [
+    const inspectedInvocation = await cli.run({
+      arguments: [
         "inspect-web-page",
         browser.endpoint,
         "allowed-page",
@@ -69,8 +274,11 @@ it(
         "--include-websocket-shapes",
         "--json",
       ],
-      process.env,
-    );
+      environment: process.env,
+    });
+    expect(inspectedInvocation.exitCode, inspectedInvocation.stderr).toBe(0);
+    expect(inspectedInvocation.signal).toBeNull();
+    const inspected = inspectedInvocation.json;
     expect(inspected).toMatchObject({
       operation: "inspect_web_page",
       provider: { id: "rea-cdp-browser" },
@@ -90,15 +298,18 @@ it(
       },
     });
     const inspection = normalizedResult(inspected);
-    const compared = await runCli(
-      [
+    const comparedInvocation = await cli.run({
+      arguments: [
         "compare-web-captures",
-        JSON.stringify({ inspection }),
+        JSON.stringify({ inspection, scenario: { caller_metadata: true } }),
         JSON.stringify({ inspection }),
         "--json",
       ],
-      process.env,
-    );
+      environment: process.env,
+    });
+    expect(comparedInvocation.exitCode, comparedInvocation.stderr).toBe(0);
+    expect(comparedInvocation.signal).toBeNull();
+    const compared = comparedInvocation.json;
     expect(compared).toMatchObject({
       operation: "compare_web_captures",
       normalized_result: {
@@ -108,85 +319,196 @@ it(
         },
       },
     });
-    const scenarioCapture = completeScenarioCapture();
-    const scenarioCompared = await runCli(
-      [
-        "compare-web-captures",
-        JSON.stringify(scenarioCapture),
-        JSON.stringify(scenarioCapture),
-        "--normalization-json",
-        '{"rules":[]}',
-        "--json",
-      ],
-      process.env,
-    );
-    expect(scenarioCompared).toMatchObject({
-      operation: "compare_web_captures",
-      normalized_result: {
-        comparison_kind: "browser_scenario",
-        overall_status: "unchanged",
-        alignment: { status: "aligned", aligned_steps: 2 },
-      },
-    });
-    const intentionalPolicy = await runCli(
-      [
-        "compare-web-captures",
-        JSON.stringify(scenarioCapture),
-        JSON.stringify(scenarioCapture),
-        "--normalization-json",
-        JSON.stringify({
-          rules: [
-            {
-              rule_id: "domain",
-              artifacts: ["url"],
-              match: "app.example.test",
-              replacement: "normalized.test",
-            },
-          ],
-        }),
-        "--json",
-      ],
-      process.env,
-    );
-    expect(intentionalPolicy).toMatchObject({
-      normalized_result: {
-        normalization: { rules: [{ rule_id: "domain" }] },
-      },
-    });
-
-    const malformedPolicy = await runCli(
-      [
-        "compare-web-captures",
-        JSON.stringify(scenarioCapture),
-        JSON.stringify(scenarioCapture),
-        "--normalization-json",
-        "{invalid-policy",
-        "--json",
-      ],
-      process.env,
-    );
-    expect(malformedPolicy).toMatchObject({
-      error: "Browser observation failed",
-      code: "invalid_request",
-      details: {
-        operation: "compare_web_captures",
-        issues: [
-          {
-            path: ["normalization"],
-            reason: "invalid_format",
-            expected: "JSON",
-          },
-        ],
-      },
-    });
+    await assertScenarioComparisonPolicy(cli);
   },
-  INTEGRATION_TEST_TIMEOUT_MS,
 );
 
+cliTest(
+  "browser CLI attaches through a browser socket and records it redacted",
+  async ({ cli }) => {
+    const browser = await startFakeCdpBrowser();
+    browsers.push(browser);
+    const inspectedInvocation = await cli.run({
+      arguments: [
+        "inspect-web-page",
+        browser.browserWebSocketUrl,
+        "allowed-page",
+        "--observation-ms",
+        "0",
+        "--json",
+      ],
+      environment: process.env,
+    });
+    expect(inspectedInvocation.exitCode, inspectedInvocation.stderr).toBe(0);
+    expect(inspectedInvocation.signal).toBeNull();
+    const inspected = inspectedInvocation.json;
+    expect(inspected).toMatchObject({
+      operation: "inspect_web_page",
+      parameters: {
+        cdp_endpoint: browser.browserWebSocketUrl.replace(
+          /fake$/u,
+          "[REDACTED]",
+        ),
+      },
+      normalized_result: { target: { target_id: "allowed-page" } },
+    });
+    expect(JSON.stringify(inspected)).not.toContain("/devtools/browser/fake");
+
+    const refusedInvocation = await cli.run({
+      arguments: [
+        "list-browser-targets",
+        browser.browserWebSocketUrl.replace(/fake$/u, "not-this-browser"),
+        "--json",
+      ],
+      environment: process.env,
+    });
+    expect(refusedInvocation.exitCode, refusedInvocation.stderr).toBe(1);
+    expect(refusedInvocation.signal).toBeNull();
+    const refused = refusedInvocation.json;
+    expect(refused).toMatchObject({
+      code: "provider_unavailable",
+      details: {
+        operation: "list_browser_targets",
+        reason: "endpoint_unreachable",
+      },
+    });
+    expect(JSON.stringify(refused)).not.toContain("not-this-browser");
+  },
+);
+
+describe("scenario comparison CLI diagnostics", () => {
+  const rule = {
+    rule_id: "domain",
+    artifacts: ["url"],
+    match: "app.example.test",
+    replacement: "normalized.test",
+  };
+  cliTest.for([
+    {
+      name: "duplicate rule IDs",
+      normalization: { rules: [rule, rule] },
+      issue: {
+        path: ["normalizationJson", "rules", 1, "rule_id"],
+        reason: "invalid_value",
+        message: "Normalization rule IDs must be unique",
+      },
+    },
+    {
+      name: "duplicate artifact kinds",
+      normalization: { rules: [{ ...rule, artifacts: ["url", "url"] }] },
+      issue: {
+        path: ["normalizationJson", "rules", 0, "artifacts"],
+        reason: "invalid_value",
+        message: "Normalization rule artifact kinds must be unique",
+      },
+    },
+    {
+      name: "structurally invalid rules",
+      normalization: { rules: "invalid" },
+      issue: {
+        path: ["normalizationJson", "rules"],
+        reason: "invalid_type",
+        expected: "array",
+      },
+    },
+  ])(
+    "retains scenario normalization diagnostics for $name",
+    async ({ normalization, issue }, { cli }) => {
+      const capture = JSON.stringify(completeScenarioCapture());
+      const resultInvocation = await cli.run({
+        arguments: [
+          "compare-web-captures",
+          capture,
+          capture,
+          "--normalization-json",
+          JSON.stringify(normalization),
+          "--json",
+        ],
+        environment: process.env,
+      });
+      expect(resultInvocation.exitCode, resultInvocation.stderr).toBe(1);
+      expect(resultInvocation.signal).toBeNull();
+      const result = resultInvocation.json;
+      expect(result).toMatchObject({
+        code: "invalid_request",
+        details: { operation: "compare_web_captures", issues: [issue] },
+      });
+    },
+  );
+
+  cliTest(
+    "keeps malformed scenario diagnostics in the selected capture group",
+    async ({ cli }) => {
+      const capture = completeScenarioCapture();
+      const resultInvocation = await cli.run({
+        arguments: [
+          "compare-web-captures",
+          JSON.stringify({ ...capture, duration_ms: "invalid" }),
+          JSON.stringify(capture),
+          "--json",
+        ],
+        environment: process.env,
+      });
+      expect(resultInvocation.exitCode, resultInvocation.stderr).toBe(1);
+      expect(resultInvocation.signal).toBeNull();
+      const result = resultInvocation.json;
+      expect(result).toMatchObject({
+        code: "invalid_request",
+        details: {
+          operation: "compare_web_captures",
+          issues: [
+            {
+              path: ["beforeJson", "duration_ms"],
+              reason: "invalid_type",
+              expected: "number",
+            },
+          ],
+        },
+      });
+    },
+  );
+
+  cliTest.for(["omitted", "misspelled"])(
+    "reports the missing scenario manifest when it is %s on both captures",
+    async (kind, { cli }) => {
+      const { scenario, ...capture } = completeScenarioCapture();
+      const input = JSON.stringify(
+        kind === "omitted" ? capture : { ...capture, scneario: scenario },
+      );
+      const resultInvocation = await cli.run({
+        arguments: ["compare-web-captures", input, input, "--json"],
+        environment: process.env,
+      });
+      expect(resultInvocation.exitCode, resultInvocation.stderr).toBe(1);
+      expect(resultInvocation.signal).toBeNull();
+      const result = resultInvocation.json;
+      expect(result).toMatchObject({
+        code: "invalid_request",
+        details: {
+          operation: "compare_web_captures",
+          issues: expect.arrayContaining([
+            {
+              path: ["beforeJson", "scenario"],
+              reason: "missing_argument",
+              expected: "object",
+            },
+            {
+              path: ["afterJson", "scenario"],
+              reason: "missing_argument",
+              expected: "object",
+            },
+          ]),
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain('"inspection"');
+    },
+  );
+});
+
 describe("browser CLI capture parity", () => {
-  it(
+  cliTest(
     "runs analysis, session, WebMCP, screenshot, and comparison from explicit request scope",
-    async () => {
+    async ({ cli }) => {
       const browser = await startFakeCdpBrowser({
         sessionTimeline: "same_origin",
         webMcpTools: true,
@@ -194,8 +516,8 @@ describe("browser CLI capture parity", () => {
       });
       browsers.push(browser);
       const scopeArgs = ["--allowed-origins", browser.allowedOrigin];
-      const analyzed = await runCli(
-        [
+      const analyzedInvocation = await cli.run({
+        arguments: [
           "analyze-web-bundle",
           browser.endpoint,
           "allowed-page",
@@ -204,8 +526,11 @@ describe("browser CLI capture parity", () => {
           "0",
           "--json",
         ],
-        process.env,
-      );
+        environment: process.env,
+      });
+      expect(analyzedInvocation.exitCode, analyzedInvocation.stderr).toBe(0);
+      expect(analyzedInvocation.signal).toBeNull();
+      const analyzed = analyzedInvocation.json;
       expect(analyzed).toMatchObject({
         operation: "analyze_web_bundle",
         normalized_result: {
@@ -213,8 +538,8 @@ describe("browser CLI capture parity", () => {
           observations: { source_maps: { status: "not_requested" } },
         },
       });
-      const observedSession = await runCli(
-        [
+      const observedSessionInvocation = await cli.run({
+        arguments: [
           "observe-web-session",
           browser.endpoint,
           "allowed-page",
@@ -223,8 +548,14 @@ describe("browser CLI capture parity", () => {
           "5",
           "--json",
         ],
-        process.env,
-      );
+        environment: process.env,
+      });
+      expect(
+        observedSessionInvocation.exitCode,
+        observedSessionInvocation.stderr,
+      ).toBe(0);
+      expect(observedSessionInvocation.signal).toBeNull();
+      const observedSession = observedSessionInvocation.json;
       expect(observedSession).toMatchObject({
         operation: "observe_web_session",
         normalized_result: {
@@ -234,8 +565,8 @@ describe("browser CLI capture parity", () => {
           ]),
         },
       });
-      const webMcp = await runCli(
-        [
+      const webMcpInvocation = await cli.run({
+        arguments: [
           "discover-webmcp-tools",
           browser.endpoint,
           "allowed-page",
@@ -244,43 +575,60 @@ describe("browser CLI capture parity", () => {
           "0",
           "--json",
         ],
-        process.env,
-      );
+        environment: process.env,
+      });
+      expect(webMcpInvocation.exitCode, webMcpInvocation.stderr).toBe(0);
+      expect(webMcpInvocation.signal).toBeNull();
+      const webMcp = webMcpInvocation.json;
       expect(webMcp).toMatchObject({
         operation: "discover_webmcp_tools",
         normalized_result: {
           tools: {
-            items: [expect.objectContaining({ name: "search_orders" })],
+            items: [
+              expect.objectContaining({
+                name: "search_orders",
+                annotations: expect.objectContaining({
+                  consequential: true,
+                }),
+              }),
+            ],
           },
         },
       });
-      const screenshot = await runCli(
-        [
+      const screenshotInvocation = await cli.run({
+        arguments: [
           "capture-web-screenshot",
           browser.endpoint,
           "allowed-page",
           ...scopeArgs,
           "--json",
         ],
-        process.env,
+        environment: process.env,
+      });
+      expect(screenshotInvocation.exitCode, screenshotInvocation.stderr).toBe(
+        0,
       );
+      expect(screenshotInvocation.signal).toBeNull();
+      const screenshot = screenshotInvocation.json;
       const artifact = screenshotArtifact(screenshot);
       expect(artifact).toMatchObject({ media_type: "image/png", bytes: 70 });
-      const visual = await runCli(
-        [
+      const visualInvocation = await cli.run({
+        arguments: [
           "compare-web-screenshots",
           JSON.stringify(artifact),
           JSON.stringify(artifact),
           "--json",
         ],
-        process.env,
-      );
+        environment: process.env,
+      });
+      expect(visualInvocation.exitCode, visualInvocation.stderr).toBe(0);
+      expect(visualInvocation.signal).toBeNull();
+      const visual = visualInvocation.json;
       expect(visual).toMatchObject({
         operation: "compare_web_screenshots",
         normalized_result: { status: "identical", changed_pixels: 0 },
       });
     },
-    INTEGRATION_TEST_TIMEOUT_MS,
   );
 });
 
@@ -294,11 +642,107 @@ const screenshotArtifact = (value: unknown): Record<string, unknown> => {
   return value.normalized_result.artifact;
 };
 
-const normalizedResult = (value: unknown): Record<string, unknown> => {
-  if (!isRecord(value) || !isRecord(value.normalized_result))
-    throw new TypeError("Missing CLI normalized result");
-  return value.normalized_result;
+const assertScenarioComparisonPolicy = async (cli: TestCli): Promise<void> => {
+  const scenarioCapture = completeScenarioCapture();
+  const scenarioComparedInvocation = await cli.run({
+    arguments: [
+      "compare-web-captures",
+      JSON.stringify(scenarioCapture),
+      JSON.stringify(scenarioCapture),
+      "--normalization-json",
+      '{"rules":[]}',
+      "--json",
+    ],
+    environment: process.env,
+  });
+  expect(
+    scenarioComparedInvocation.exitCode,
+    scenarioComparedInvocation.stderr,
+  ).toBe(0);
+  expect(scenarioComparedInvocation.signal).toBeNull();
+  const scenarioCompared = scenarioComparedInvocation.json;
+  expect(scenarioCompared).toMatchObject({
+    operation: "compare_web_captures",
+    normalized_result: {
+      comparison_kind: "browser_scenario",
+      overall_status: "unchanged",
+      alignment: { status: "aligned", aligned_steps: 2 },
+    },
+  });
+  const intentionalPolicyInvocation = await cli.run({
+    arguments: [
+      "compare-web-captures",
+      JSON.stringify(scenarioCapture),
+      JSON.stringify(scenarioCapture),
+      "--normalization-json",
+      JSON.stringify({
+        rules: [
+          {
+            rule_id: "domain",
+            artifacts: ["url"],
+            match: "app.example.test",
+            replacement: "normalized.test",
+          },
+        ],
+      }),
+      "--json",
+    ],
+    environment: process.env,
+  });
+  expect(
+    intentionalPolicyInvocation.exitCode,
+    intentionalPolicyInvocation.stderr,
+  ).toBe(0);
+  expect(intentionalPolicyInvocation.signal).toBeNull();
+  const intentionalPolicy = intentionalPolicyInvocation.json;
+  expect(intentionalPolicy).toMatchObject({
+    normalized_result: {
+      normalization: { rules: [{ rule_id: "domain" }] },
+    },
+  });
+
+  const malformedPolicyInvocation = await cli.run({
+    arguments: [
+      "compare-web-captures",
+      JSON.stringify(scenarioCapture),
+      JSON.stringify(scenarioCapture),
+      "--normalization-json",
+      "{invalid-policy",
+      "--json",
+    ],
+    environment: process.env,
+  });
+  expect(
+    malformedPolicyInvocation.exitCode,
+    malformedPolicyInvocation.stderr,
+  ).toBe(1);
+  expect(malformedPolicyInvocation.signal).toBeNull();
+  const malformedPolicy = malformedPolicyInvocation.json;
+  expect(malformedPolicy).toMatchObject({
+    code: "invalid_request",
+    details: {
+      operation: "compare_web_captures",
+      issues: [
+        {
+          path: ["normalizationJson"],
+          reason: "invalid_format",
+          expected: "JSON",
+        },
+      ],
+    },
+  });
 };
+
+const compareCapturesCli = (cli: TestCli, before: unknown, after: unknown) =>
+  cli.run({
+    arguments: [
+      "compare-web-captures",
+      JSON.stringify(before),
+      JSON.stringify(after),
+      "--json",
+    ],
+    environment: process.env,
+  });
 
 const completeScenarioCapture = () => {
   const url = {
@@ -352,17 +796,85 @@ const completeScenarioCapture = () => {
         response_body: false,
         header_values: false,
       },
+      event_families: [],
+      limits: DEFAULT_BROWSER_SCENARIO_CAPTURE_LIMITS,
     },
     duration_ms: 1,
     steps: [
       step(0, "scenario_start", "scenario_start"),
       step(1, "open-settings", "click"),
     ],
-    events: { retained: 0, dropped: 0, items: [] },
+    events: {
+      retained: 0,
+      dropped: 0,
+      items: [],
+      omissions: {
+        by_kind: [],
+        network_transactions: [],
+        network_transaction_range: null,
+      },
+    },
     completeness,
     limitations: [],
   };
 };
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
+cliTest(
+  "compares reordered scenario storage through the public CLI and commits the rule",
+  async ({ cli }) => {
+    const capture = completeScenarioCapture();
+    const entries = [
+      { name: "theme", value_state: "hashed", value_sha256: "a".repeat(64) },
+      { name: "locale", value_state: "hashed", value_sha256: "b".repeat(64) },
+    ];
+    const withStorage = (values: typeof entries) => ({
+      ...capture,
+      steps: capture.steps.map((step) => ({
+        ...step,
+        artifacts: {
+          ...step.artifacts,
+          storage: {
+            state: "captured",
+            value: {
+              fingerprint_version: BROWSER_STORAGE_FINGERPRINT_VERSION,
+              cookies: [],
+              local_storage: values,
+              session_storage: [],
+            },
+          },
+        },
+      })),
+    });
+    const comparedInvocation = await compareCapturesCli(
+      cli,
+      withStorage(entries),
+      withStorage(entries.toReversed()),
+    );
+    expect(comparedInvocation.exitCode, comparedInvocation.stderr).toBe(0);
+    expect(comparedInvocation.signal).toBeNull();
+    const compared = comparedInvocation.json;
+    expect(compared).toMatchObject({
+      operation: "compare_web_captures",
+      normalized_result: {
+        comparison_kind: "browser_scenario",
+        overall_status: "unchanged",
+        normalization: {
+          built_in_rules: expect.arrayContaining([
+            "compare_storage_entries_as_unordered_collection",
+          ]),
+        },
+      },
+    });
+    const changedInvocation = await compareCapturesCli(
+      cli,
+      withStorage(entries),
+      withStorage(entries.slice(1)),
+    );
+    expect(changedInvocation.exitCode, changedInvocation.stderr).toBe(0);
+    expect(changedInvocation.signal).toBeNull();
+    const changed = changedInvocation.json;
+    expect(changed).toMatchObject({
+      normalized_result: { overall_status: "changed" },
+    });
+  },
+);

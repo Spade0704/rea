@@ -1,6 +1,8 @@
+import { appendToMapList } from "../../domain/appendToMapList.js";
 import {
   addArtifactContainsEdge,
   addStaticInferenceEdge,
+  artifactLocalIdentity,
   createElectronRoleNode,
   linkElectronRoleToAsset,
   type JavaScriptArtifactGraphContext,
@@ -10,19 +12,17 @@ import {
   staticInferenceEvidence,
 } from "./JavaScriptArtifactGraphEvidence.js";
 import { completeApplicationCoverage } from "../../domain/javascript/javascriptApplicationEvidenceSchemas.js";
+import type { JavaScriptHtmlScriptObservation } from "./JavaScriptArtifactAnalysisTypes.js";
 import { resolveArtifactPathByContext } from "./JavaScriptArtifactPathResolution.js";
 
-/** Project HTML renderer entrypoints and their local script assets. */
 export const addJavaScriptHtmlRoles = (
   context: JavaScriptArtifactGraphContext,
 ): void => {
-  const byHtml = new Map<string, typeof context.analysis.html_scripts>();
+  const byHtml = new Map<string, JavaScriptHtmlScriptObservation[]>();
   for (const script of context.analysis.html_scripts) {
-    const existing = byHtml.get(script.html_path);
-    byHtml.set(
-      script.html_path,
-      existing === undefined ? [script] : [...existing, script],
-    );
+    if (script.script_type !== "classic" && script.script_type !== "module")
+      continue;
+    appendToMapList(byHtml, script.html_path, script);
   }
   for (const [htmlPath, scripts] of byHtml) {
     const html = context.filesByPath.get(htmlPath);
@@ -57,6 +57,9 @@ export const addJavaScriptHtmlRoles = (
         sourcePath: html.path,
         context: "html-reference",
         files: context.filesByPath,
+        jsonDocuments: context.analysis.jsonDocuments,
+        directoryPaths: context.directoryPaths,
+        unanalyzedFiles: context.unanalyzedFiles,
         htmlBaseHref: script.base_href,
       });
       const resolvedPath = resolution.resolved_path;
@@ -108,41 +111,53 @@ export const addJavaScriptHtmlRoles = (
   }
 };
 
-/** Project original source names and optional content digests from approved maps. */
 export const addJavaScriptSourceMapOriginals = (
   context: JavaScriptArtifactGraphContext,
 ): void => {
   for (const sourceMap of context.analysis.source_maps) {
+    if (sourceMap.sources.length === 0) continue;
     const mapFile = context.filesByPath.get(sourceMap.path);
     const mapNode = context.fileNodes.get(sourceMap.path);
     if (mapFile === undefined || mapNode === undefined) continue;
-    const coverage = completeApplicationCoverage();
+    const evidence = artifactObservationEvidence({
+      sha256: mapFile.sha256,
+      path: mapFile.path,
+      operation: "parse-local-source-map",
+      coverage: completeApplicationCoverage(),
+      limitations: sourceMap.limitation === null ? [] : [sourceMap.limitation],
+    });
     for (const original of sourceMap.sources) {
+      const reference = original.reference;
       const node = context.accumulator.addNode({
-        kind: "source-module",
-        identity: {
-          strategy: "source-map-original",
-          stability: "source-map-exact",
-          source_map_sha256: mapFile.sha256,
-          original_source: original.reference.source_name,
-          source_root: original.reference.source_root,
-          source_sha256: original.content_sha256,
-        },
+        kind: reference === null ? "unknown" : "source-module",
+        identity:
+          reference === null
+            ? artifactLocalIdentity(
+                mapFile.sha256,
+                "source-map-unnamed-declaration",
+                String(original.declaration_index),
+              )
+            : {
+                strategy: "source-map-original",
+                stability: "source-map-exact",
+                source_map_sha256: mapFile.sha256,
+                original_source: reference.source_name,
+                source_root: reference.source_root,
+                source_sha256: original.content_sha256,
+              },
         observations: [
           {
-            label: original.reference.source_name || null,
-            source_map_reference: original.reference,
+            label: reference?.source_name || null,
+            source_map_reference: reference,
             properties: {
+              section_path: [...original.section_path],
+              source_index: original.source_index,
+              declaration_index: original.declaration_index,
+              source_name_available: reference !== null,
               content_available: original.content !== null,
+              content_sha256: original.content_sha256,
             },
-            evidence: artifactObservationEvidence({
-              sha256: mapFile.sha256,
-              path: mapFile.path,
-              operation: "parse-local-source-map",
-              coverage,
-              limitations:
-                sourceMap.limitation === null ? [] : [sourceMap.limitation],
-            }),
+            evidence,
           },
         ],
       });
@@ -151,17 +166,13 @@ export const addJavaScriptSourceMapOriginals = (
         target_node_id: node.node_id,
         relation: "contains",
         properties: {
-          original_source: original.reference.source_name,
-          source_root: original.reference.source_root,
+          section_path: [...original.section_path],
+          source_index: original.source_index,
+          declaration_index: original.declaration_index,
+          original_source: reference?.source_name ?? null,
+          source_root: reference?.source_root ?? null,
         },
-        evidence: artifactObservationEvidence({
-          sha256: mapFile.sha256,
-          path: mapFile.path,
-          operation: "parse-local-source-map",
-          coverage,
-          limitations:
-            sourceMap.limitation === null ? [] : [sourceMap.limitation],
-        }),
+        evidence,
       });
     }
   }

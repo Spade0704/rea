@@ -1,32 +1,91 @@
 import { expect, it } from "vitest";
+// distinct-adapter: CLI checks apktool launcher configuration refusals, locale option validation and per-invocation exit status. MCP boundary checks advertised schemas, locale bounds, provider pass-through and batched string-table requests.
+import { toolSetupRemediation } from "../../../src/domain/toolSetupRemediation.js";
 
-import { serveCli as serve } from "./cliServeHarness.js";
+import {
+  expectConfigurationRefusal,
+  serveCli as serve,
+} from "./cliServeHarness.js";
 
-it.each(["inspect-apktool-client", "decode-android-resources"])(
-  "%s advertises a schema through the public CLI",
-  async (command) => {
-    const result = await serve([command, "--schema", "--json"]);
-    expect(result.exitCode, command).toBe(0);
-    const schema = JSON.parse(result.stdout) as { args?: unknown };
-    expect(schema).toBeTruthy();
+const MISSING_APKTOOL =
+  process.platform === "win32"
+    ? "C:\\nonexistent\\apktool"
+    : "/nonexistent/apktool";
+
+const apktoolMissingRepair = toolSetupRemediation(
+  "apktool",
+  "Set REA_APKTOOL_COMMAND",
+);
+
+it.each([
+  [
+    ["decode-android-resources", "/targets/app.apk", "--json"],
+    MISSING_APKTOOL,
+    `The selected apktool launcher was not found: ${MISSING_APKTOOL}`,
+    apktoolMissingRepair,
+  ],
+  [
+    ["decode-android-resources", "/targets/app.apk", "--json"],
+    "relative/apktool",
+    "REA_APKTOOL_COMMAND must be an absolute path to the apktool launcher",
+    "Set REA_APKTOOL_COMMAND to an absolute apktool launcher path",
+  ],
+])(
+  "%j with REA_APKTOOL_COMMAND=%s names the host requirement",
+  async (argv, command, reason, repair) => {
+    const result = await serve(argv, { REA_APKTOOL_COMMAND: command });
+    expectConfigurationRefusal(result, reason, repair);
   },
 );
 
-it("reports a missing apktool launcher with recovery guidance", async () => {
-  const result = await serve(["inspect-apktool-client", "--json"], {
-    REA_APKTOOL_COMMAND: "/nonexistent/apktool",
-  });
-  expect(result.stdout).toContain("capability_unavailable");
-  expect(result.stdout).toContain("REA_APKTOOL_COMMAND");
-});
+it("reports each invocation's effective exit status and restores the host status", async () => {
+  const originalExitCode = process.exitCode;
+  process.exitCode = 23;
+  try {
+    const environment = { REA_APKTOOL_COMMAND: MISSING_APKTOOL };
+    const failed = await serve(
+      ["inspect-apktool-client", "--json"],
+      environment,
+    );
+    expectConfigurationRefusal(
+      failed,
+      `The selected apktool launcher was not found: ${MISSING_APKTOOL}`,
+      apktoolMissingRepair,
+    );
+    expect(process.exitCode).toBe(23);
 
-it("validates the locale option before launching apktool", async () => {
-  const result = await serve([
-    "decode-android-resources",
-    "/targets/app.apk",
-    "--locale",
-    "not a locale",
-    "--json",
-  ]);
-  expect(result.stdout).toContain("invalid");
+    const success = await serve(
+      ["inspect-apktool-client", "--help"],
+      environment,
+    );
+    expect(success.exitCode).toBe(0);
+    expect(success.stdout).toContain(
+      "Inspect the caller-selected apktool launcher",
+    );
+    expect(process.exitCode).toBe(23);
+
+    const parserFailure = await serve(
+      [
+        "decode-android-resources",
+        "/targets/app.apk",
+        "--locale",
+        "not a locale",
+        "--json",
+      ],
+      environment,
+    );
+    expect(parserFailure.exitCode).toBe(1);
+    expect(JSON.parse(parserFailure.stdout)).toMatchObject({
+      code: "VALIDATION_ERROR",
+      fieldErrors: [
+        {
+          code: "invalid_format",
+          path: "locale",
+        },
+      ],
+    });
+    expect(process.exitCode).toBe(23);
+  } finally {
+    process.exitCode = originalExitCode;
+  }
 });

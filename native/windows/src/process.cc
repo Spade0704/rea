@@ -19,19 +19,55 @@ public:
   }
 };
 
-static Handle createJob() {
+static Handle createJob(ULONGLONG memoryLimit = 0) {
   Handle job(CreateJobObjectW(nullptr, nullptr));
   require(job.valid(), "Create owned Job Object failed");
+  const DWORD flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | (memoryLimit != 0 ? JOB_OBJECT_LIMIT_JOB_MEMORY : 0);
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
-  policy.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  policy.BasicLimitInformation.LimitFlags = flags;
+  policy.JobMemoryLimit = static_cast<SIZE_T>(memoryLimit);
   require(SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &policy, sizeof(policy)),
           "Apply kill-on-owner-close Job Object policy failed");
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION actual{};
   require(QueryInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &actual, sizeof(actual), nullptr),
           "Read Job Object policy failed");
-  require(actual.BasicLimitInformation.LimitFlags == JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+  require(actual.BasicLimitInformation.LimitFlags == flags,
           "Job Object policy permits unexpected breakaway", L"", ERROR_ACCESS_DENIED);
+  require(memoryLimit == 0 || static_cast<ULONGLONG>(actual.JobMemoryLimit) == memoryLimit,
+          "Job Object memory limit was not applied exactly", L"", ERROR_INVALID_PARAMETER);
   return job;
+}
+
+static Handle createNotifications(HANDLE job) {
+  Handle port(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1));
+  require(port.valid(), "Create owned Job Object notification port failed");
+  JOBOBJECT_ASSOCIATE_COMPLETION_PORT association{};
+  association.CompletionKey = job;
+  association.CompletionPort = port.get();
+  require(SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &association, sizeof(association)),
+          "Associate owned Job Object notification port failed");
+  return port;
+}
+
+static ULONGLONG jobMemoryLimit(napi_env env, napi_value value) {
+  const double requested = numeric(env, value);
+  require(requested >= 1 && requested <= 9007199254740991.0 &&
+              static_cast<double>(static_cast<ULONGLONG>(requested)) == requested,
+          "Job memory limit must be a positive safe integer", L"", ERROR_INVALID_PARAMETER);
+  SYSTEM_INFO system{};
+  GetSystemInfo(&system);
+  const auto limit = static_cast<ULONGLONG>(requested);
+  require(system.dwPageSize != 0 && limit % system.dwPageSize == 0,
+          "Job memory limit must be a whole number of pages", L"", ERROR_INVALID_PARAMETER);
+  return limit;
+}
+
+static bool singleProcessorGroup(HANDLE process, USHORT& group) {
+  USHORT count = 1;
+  std::array<USHORT, 1> groups{};
+  if (!GetProcessGroupAffinity(process, &count, groups.data()) || count != 1) return false;
+  group = groups[0];
+  return true;
 }
 
 static void pipe(Handle& read, Handle& write, bool parentReads = true) {
@@ -42,14 +78,32 @@ static void pipe(Handle& read, Handle& write, bool parentReads = true) {
   require(SetHandleInformation(parentReads ? read.get() : write.get(), HANDLE_FLAG_INHERIT, 0), "Protect parent process pipe handle inheritance failed");
 }
 
+static bool ordinaryAbsoluteExecutablePath(const std::wstring& path) {
+  if (path.size() >= 3 && path[1] == L':' && path[2] == L'\\') return true;
+  if (path.size() < 5 || path[0] != L'\\' || path[1] != L'\\') return false;
+  const auto serverEnd = path.find(L'\\', 2);
+  if (serverEnd == std::wstring::npos || serverEnd == 2) return false;
+  const auto server = path.substr(2, serverEnd - 2);
+  if (server == L"." || server == L".." || server == L"?") return false;
+  const auto shareEnd = path.find(L'\\', serverEnd + 1);
+  if (shareEnd == std::wstring::npos || shareEnd == serverEnd + 1 ||
+      shareEnd + 1 == path.size() || path.back() == L'\\') return false;
+  const auto share = path.substr(serverEnd + 1, shareEnd - serverEnd - 1);
+  return share != L"." && share != L"..";
+}
+
 std::unique_ptr<Process> spawnProcess(const std::wstring& command, const std::wstring& commandLine,
                                     const std::wstring& cwd, const std::vector<std::wstring>& environment,
-                                    bool protocolStdin) {
+                                    bool protocolStdin, ULONGLONG memoryLimit) {
   const auto executable = ordinaryDriveSeparators(command);
-  require(executable.size() >= 3 && executable[1] == L':' && executable[2] == L'\\',
+  require(ordinaryAbsoluteExecutablePath(executable),
           "Owned Windows process requires an absolute executable path", command, ERROR_INVALID_PARAMETER);
   auto result = std::make_unique<Process>();
-  result->job = createJob();
+  result->job = createJob(memoryLimit);
+  if (memoryLimit != 0) {
+    result->notifications = createNotifications(result->job.get());
+    result->memoryLimit = memoryLimit;
+  }
   Handle stdoutWrite, stderrWrite;
   pipe(result->stdoutRead, stdoutWrite); pipe(result->stderrRead, stderrWrite);
   SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
@@ -72,8 +126,6 @@ std::unique_ptr<Process> spawnProcess(const std::wstring& command, const std::ws
   startup.StartupInfo.hStdOutput = stdoutWrite.get();
   startup.StartupInfo.hStdError = stderrWrite.get();
   startup.lpAttributeList = attributes.get();
-  // Windows environment names use ordinal case-insensitive comparison, not
-  // locale collation or JavaScript's expanding Unicode uppercase conversion.
   auto orderedEnvironment = environment;
   auto keyLength = [&](const std::wstring& entry) {
     const auto end = entry.find(L'=', entry.front() == L'=' ? 1 : 0);
@@ -115,9 +167,6 @@ std::unique_ptr<Process> spawnProcess(const std::wstring& command, const std::ws
   result->process.reset(process.hProcess);
   Handle thread(process.hThread);
   result->pid = process.dwProcessId;
-  // An elevated token may default file ownership to Administrators. Normalize
-  // only the suspended child's default owner so its runtime files belong to the
-  // current user; the caller's token and privileges are not modified.
   HANDLE rawToken;
   require(OpenProcessToken(result->process.get(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &rawToken),
           "Open suspended process default-owner token failed", command);
@@ -133,8 +182,16 @@ std::unique_ptr<Process> spawnProcess(const std::wstring& command, const std::ws
   DWORD_PTR affinity = 0, systemAffinity = 0;
   require(GetProcessAffinityMask(GetCurrentProcess(), &affinity, &systemAffinity),
           "Read caller process affinity failed", command);
-  if (affinity != 0)
+  USHORT callerGroup = 0, childGroup = 0;
+  const bool sharedGroup = singleProcessorGroup(GetCurrentProcess(), callerGroup) &&
+                           singleProcessorGroup(result->process.get(), childGroup) &&
+                           callerGroup == childGroup;
+  if (affinity != 0 && sharedGroup)
     require(SetProcessAffinityMask(result->process.get(), affinity), "Preserve caller process affinity failed", command);
+  else
+    require(affinity == 0 || affinity == systemAffinity,
+            "Caller CPU affinity cannot bound an owned process in another processor group", command,
+            ERROR_INVALID_PARAMETER);
   const DWORD priority = GetPriorityClass(GetCurrentProcess());
   require(priority != 0 && SetPriorityClass(result->process.get(), priority),
           "Preserve caller process priority failed", command);
@@ -148,18 +205,32 @@ std::unique_ptr<Process> spawnProcess(const std::wstring& command, const std::ws
 }
 
 static napi_value readOutput(napi_env env, Handle& read, bool& ended) {
-  std::array<unsigned char, 65536> bytes;
-  DWORD available = 0, count = 0;
-  if (!read.valid()) ended = true;
-  else if (!PeekNamedPipe(read.get(), nullptr, 0, nullptr, &available, nullptr)) {
-    require(GetLastError() == ERROR_BROKEN_PIPE, "Observe owned process output failed");
-    read.reset(); ended = true;
-  } else if (available > 0) {
-    require(ReadFile(read.get(), bytes.data(), std::min<DWORD>(available, bytes.size()), &count, nullptr),
-            "Read owned process output failed");
+  constexpr size_t kMaximumReadPerPoll = 1024 * 1024;
+  std::array<unsigned char, 65536> chunk;
+  std::vector<unsigned char> bytes;
+  if (!read.valid() || read.closeBlocked()) ended = true;
+  else {
+    while (bytes.size() < kMaximumReadPerPoll) {
+      DWORD available = 0;
+      if (!PeekNamedPipe(read.get(), nullptr, 0, nullptr, &available, nullptr)) {
+        require(GetLastError() == ERROR_BROKEN_PIPE,
+                "Observe owned process output failed");
+        read.release();
+        ended = true;
+        break;
+      }
+      if (available == 0) break;
+      const auto requested = static_cast<DWORD>(std::min<size_t>(
+          {available, chunk.size(), kMaximumReadPerPoll - bytes.size()}));
+      DWORD count = 0;
+      require(ReadFile(read.get(), chunk.data(), requested, &count, nullptr) &&
+                  count > 0,
+              "Read owned process output failed");
+      bytes.insert(bytes.end(), chunk.begin(), chunk.begin() + count);
+    }
   }
   napi_value result;
-  check(napi_create_buffer_copy(env, count, bytes.data(), nullptr, &result));
+  check(napi_create_buffer_copy(env, bytes.size(), bytes.data(), nullptr, &result));
   return result;
 }
 
@@ -168,6 +239,26 @@ static DWORD activeProcesses(Process& process) {
   require(QueryInformationJobObject(process.job.get(), JobObjectBasicAccountingInformation, &state, sizeof(state), nullptr),
           "Observe owned Job Object settlement failed");
   return state.ActiveProcesses;
+}
+
+static void observeNotifications(Process& process) {
+  if (!process.notifications.valid()) return;
+  DWORD message = 0;
+  ULONG_PTR key = 0;
+  LPOVERLAPPED detail = nullptr;
+  while (GetQueuedCompletionStatus(process.notifications.get(), &message, &key, &detail, 0)) {
+    if (key == reinterpret_cast<ULONG_PTR>(process.job.get()) && message == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT)
+      process.memoryLimitReached = true;
+  }
+  const auto error = GetLastError();
+  require(detail == nullptr && error == WAIT_TIMEOUT, "Observe owned Job Object notifications failed", L"", error);
+}
+
+static ULONGLONG peakJobMemory(Process& process) {
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION state{};
+  require(QueryInformationJobObject(process.job.get(), JobObjectExtendedLimitInformation, &state, sizeof(state), nullptr),
+          "Observe owned Job Object memory failed");
+  return static_cast<ULONGLONG>(state.PeakJobMemoryUsed);
 }
 
 static napi_value callerToken(napi_env env) {
@@ -218,8 +309,6 @@ struct InputWork {
 static void writeInput(napi_env, void* pointer) {
   auto& work = *static_cast<InputWork*>(pointer);
   try {
-    // Anonymous pipe writes may block. Keep them off the JS thread so output
-    // polling and job termination remain live while a child stops reading.
     while (work.written < work.bytes.size()) {
       DWORD written = 0;
       const auto count = static_cast<DWORD>(std::min<size_t>(65536, work.bytes.size() - work.written));
@@ -238,16 +327,26 @@ static void writeInput(napi_env, void* pointer) {
 static void completeInput(napi_env env, napi_status status, void* pointer) {
   std::unique_ptr<InputWork> work(static_cast<InputWork*>(pointer));
   work->process->inputPending = false;
-  if (work->failure) napi_reject_deferred(env, work->deferred, failureValue(env, *work->failure));
-  else if (status != napi_ok)
-    napi_reject_deferred(env, work->deferred, failureValue(env, Failure("Owned process input worker was cancelled", L"", ERROR_OPERATION_ABORTED)));
-  else napi_resolve_deferred(env, work->deferred, number(env, work->written));
+  try {
+    if (work->failure) deliverFailure(env, work->deferred, *work->failure);
+    else if (status != napi_ok)
+      deliverFailure(env, work->deferred, Failure("Owned process input worker was cancelled", L"", ERROR_OPERATION_ABORTED));
+    else if (!exceptionPending(env))
+      napi_resolve_deferred(env, work->deferred, number(env, work->written));
+  } catch (const Failure& failure) {
+    deliverFailure(env, work->deferred, failure);
+  } catch (const std::exception& failure) {
+    deliverFailure(env, work->deferred, Failure(failure.what(), L"", ERROR_GEN_FAILURE));
+  } catch (...) {
+    deliverFailure(env, work->deferred, Failure("Unknown native input completion failure", L"", ERROR_GEN_FAILURE));
+  }
   napi_delete_reference(env, work->processReference);
   napi_delete_async_work(env, work->work);
 }
 
 static napi_value inputWrite(napi_env env, napi_value owner, Process& process, napi_value input) {
-  require(process.stdinWrite.valid(), "Owned process has no writable input", L"", ERROR_BROKEN_PIPE);
+  require(process.stdinWrite.valid() && !process.stdinWrite.closeBlocked(),
+          "Owned process has no writable input", L"", ERROR_BROKEN_PIPE);
   require(!process.inputPending, "Owned process input already has a pending write", L"", ERROR_BUSY);
   auto work = std::make_unique<InputWork>(process);
   void* bytes = nullptr;
@@ -284,16 +383,20 @@ napi_value processCall(napi_env env, const std::wstring& operation, const std::v
     return callerToken(env);
   }
   if (operation == L"process_spawn") {
-    require(args.size() == 4 || args.size() == 5, "Wrong native process launch argument count", L"", ERROR_INVALID_PARAMETER);
+    require(args.size() >= 4 && args.size() <= 6, "Wrong native process launch argument count", L"", ERROR_INVALID_PARAMETER);
     bool protocolStdin = false;
-    if (args.size() == 5) check(napi_get_value_bool(env, args[4], &protocolStdin));
+    if (args.size() >= 5) check(napi_get_value_bool(env, args[4], &protocolStdin));
+    const ULONGLONG memoryLimit = args.size() == 6 ? jobMemoryLimit(env, args[5]) : 0;
     std::vector<std::wstring> environment;
     for (const auto& entry : array(env, args[3])) environment.push_back(wide(env, entry));
-    auto process = spawnProcess(wide(env, args[0]), wide(env, args[1]), wide(env, args[2]), environment, protocolStdin);
+    auto process = spawnProcess(wide(env, args[0]), wide(env, args[1]), wide(env, args[2]), environment, protocolStdin,
+                                memoryLimit);
     auto result = object(env);
     set(env, result, "pid", number(env, process->pid));
     set(env, result, "jobAssigned", boolean(env, true));
     set(env, result, "killOnOwnerClose", boolean(env, true));
+    if (process->memoryLimit != 0)
+      set(env, result, "jobMemoryLimitBytes", number(env, static_cast<double>(process->memoryLimit)));
     set(env, result, "handle", wrap(env, std::move(process)));
     return result;
   }
@@ -304,7 +407,7 @@ napi_value processCall(napi_env env, const std::wstring& operation, const std::v
   require(args.size() == 1, "Wrong native process handle argument count", L"", ERROR_INVALID_PARAMETER);
   auto& process = static_cast<Process&>(resource(env, args[0], Kind::Process));
   if (operation == L"process_stdin_close") {
-    process.stdinWrite.reset();
+    requireReleased(process.stdinWrite, "Close owned process stdin failed");
     return null(env);
   }
   if (operation == L"process_poll") {
@@ -314,12 +417,20 @@ napi_value processCall(napi_env env, const std::wstring& operation, const std::v
     set(env, result, "stderr", readOutput(env, process.stderrRead, stderrEnded));
     set(env, result, "stdoutEnded", boolean(env, stdoutEnded));
     set(env, result, "stderrEnded", boolean(env, stderrEnded));
+    observeNotifications(process);
     const auto exited = WaitForSingleObject(process.process.get(), 0);
     require(exited == WAIT_OBJECT_0 || exited == WAIT_TIMEOUT, "Observe owned process exit failed");
     DWORD code = 0;
-    if (exited == WAIT_OBJECT_0) require(GetExitCodeProcess(process.process.get(), &code), "Read owned process exit code failed");
+    if (exited == WAIT_OBJECT_0) {
+      observeNotifications(process);
+      require(GetExitCodeProcess(process.process.get(), &code), "Read owned process exit code failed");
+    }
     set(env, result, "exitCode", exited == WAIT_OBJECT_0 ? number(env, code) : null(env));
     set(env, result, "activeProcesses", number(env, activeProcesses(process)));
+    if (process.memoryLimit != 0) {
+      set(env, result, "memoryLimitReached", boolean(env, process.memoryLimitReached));
+      set(env, result, "peakJobMemoryBytes", number(env, static_cast<double>(peakJobMemory(process))));
+    }
     return result;
   }
   if (operation == L"process_alive") return number(env, activeProcesses(process));
@@ -329,35 +440,62 @@ napi_value processCall(napi_env env, const std::wstring& operation, const std::v
     return boolean(env, active > 0);
   }
   if (operation == L"process_close") {
-    // Closing the job is the crash-safe authority; no PID enumeration is used.
-    process.job.reset(); process.process.reset(); process.stdoutRead.reset(); process.stderrRead.reset(); process.stdinWrite.reset();
+    retryRetainedNativeHandles();
+    requireReleased(process.job, "Close owned Job Object failed");
+    requireReleased(process.process, "Close owned process failed");
+    requireReleased(process.stdoutRead, "Close owned process stdout failed");
+    requireReleased(process.stderrRead, "Close owned process stderr failed");
+    requireReleased(process.stdinWrite, "Close owned process stdin failed");
+    requireReleased(process.notifications, "Close owned process notifications failed");
     process.closed = true;
     return null(env);
   }
   throw Failure("Unknown native process operation", L"", ERROR_INVALID_PARAMETER);
 }
 
-napi_value inspect(napi_env env) {
+napi_value inspect(napi_env env, std::unique_ptr<Runtime>& pending) {
+  if (pending) { closeRuntime(*pending); pending.reset(); }
   wchar_t temp[32768];
   const auto length = GetTempPathW(32768, temp);
   require(length > 0 && length < 32768, "Read temporary directory coordinate failed");
-  auto root = createRuntime(std::wstring(temp, length), L"rea-native-probe-");
-  auto filesystem = identity(env, root->directory.get(), root->path);
-  closeRuntime(*root);
+  createRuntime(std::wstring(temp, length), L"rea-native-probe-", pending);
+  napi_value filesystem;
+  try {
+    filesystem = identity(env, pending->directory.get(), pending->path, pending->filesystem);
+    verifyRuntimeFileWrite(*pending);
+  } catch (Failure& primary) {
+    cleanupFailedRuntime(pending, primary);
+    throw;
+  } catch (const std::exception& error) {
+    Failure primary(error.what(), pending ? pending->path : L"", ERROR_GEN_FAILURE);
+    cleanupFailedRuntime(pending, primary);
+    throw primary;
+  }
+  closeRuntime(*pending);
+  pending.reset();
   auto job = createJob();
   Attributes attributes(1);
   HANDLE raw = job.get();
   attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &raw, sizeof(raw));
+  auto limited = createJob(64ULL * 1024 * 1024);
+  auto notifications = createNotifications(limited.get());
   auto result = object(env);
   set(env, result, "abiVersion", number(env, 1));
   set(env, result, "nodeApiVersion", number(env, 8));
   set(env, result, "architecture", string(env, std::string("x64")));
   set(env, result, "filesystem", filesystem);
   set(env, result, "privateDacl", boolean(env, true));
+  set(env, result, "privateBridgeDescriptorAccess", boolean(env, true));
   set(env, result, "atomicJobAssignment", boolean(env, true));
   set(env, result, "killOnOwnerClose", boolean(env, true));
   set(env, result, "protocolStdin", boolean(env, true));
+  set(env, result, "jobMemoryLimit", boolean(env, true));
+  set(env, result, "runtimeWriteTransient", boolean(env, true));
+  set(env, result, "processSample", boolean(env, true));
+  set(env, result, "configPathOwnership", boolean(env, true));
+  set(env, result, "loadedImageBinding", boolean(env, true));
+  if (probeNativeUi()) set(env, result, "nativeUi", boolean(env, true));
   return result;
 }
 
-} // namespace rea
+}

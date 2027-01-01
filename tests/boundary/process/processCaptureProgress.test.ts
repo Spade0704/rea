@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import type { Client } from "@modelcontextprotocol/client";
 import { expect, onTestFinished } from "vitest";
 import { z } from "zod";
 
@@ -11,10 +11,12 @@ import { toolContract } from "../../../src/contracts/toolContracts.js";
 import { parseEvidence } from "../../../src/domain/evidence.js";
 import { parseProcessCapture } from "../../../src/domain/process/processCaptureParsing.js";
 import { silentLogger } from "../../../src/logger.js";
-import { createServer } from "../../../src/server/createServer.js";
+import { createApplicationMcpHarness } from "../../fixtures/applicationMcpHarness.js";
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { callOk } from "../../support/mcp/toolResult.js";
 import { itWithCaptureCapability } from "./processCaptureCapability.js";
+import { processCaptureResult } from "../../support/process/processCaptureResult.js";
 
 const PROGRESS_INTERVAL_MS = 100;
 
@@ -99,12 +101,20 @@ const writeScenario = async (
 
 const runCaptureCli = async (
   scenarioPath: string,
-  options: { readonly stopOnRunning?: boolean } = {},
+  options: {
+    readonly stopOnRunning?: boolean;
+    readonly env?: NodeJS.ProcessEnv;
+  } = {},
 ): Promise<CliCapture> => {
   const child = spawn(
     process.execPath,
     ["scripts/rea.mjs", "capture-process", scenarioPath, "--json"],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      ...(options.env === undefined
+        ? {}
+        : { env: { ...process.env, ...options.env } }),
+    },
   );
   let stdout = "";
   let stderr = "";
@@ -183,8 +193,6 @@ const assertRateBound = (
   intermediateCount: number,
   elapsedMs: number,
 ): void => {
-  // Pipe/transport buffering can deliver correctly spaced sends together.
-  // Exact send spacing belongs to the reporter's controlled-clock test.
   expect(intermediateCount).toBeGreaterThan(1);
   expect(intermediateCount).toBeLessThanOrEqual(
     Math.floor(elapsedMs / PROGRESS_INTERVAL_MS) + 1,
@@ -197,42 +205,36 @@ const connectProgressClient = async (
   recordNotifications = false,
 ): Promise<{
   readonly client: Client;
-  readonly notifications: string[];
+  readonly notifications: Array<{
+    readonly params: { readonly message?: string | undefined };
+  }>;
 }> => {
   const session = createTestBinarySession(() => {
     throw new Error("Process capture must not launch a binary provider");
   });
-  const server = createServer(
-    { kind: "session", session },
-    { logger: silentLogger },
-  );
-  const client = new Client({
-    name: "process-capture-progress",
-    version: "1",
+  const { client } = await createApplicationMcpHarness({
+    session,
+    serverOptions: { logger: silentLogger },
+    clientIdentity: { name: "process-capture-progress", version: "1" },
   });
-  const notifications: string[] = [];
+  const notifications: Array<{
+    readonly params: { readonly message?: string | undefined };
+  }> = [];
   if (recordNotifications) {
     client.setNotificationHandler("notifications/progress", (notification) => {
-      notifications.push(JSON.stringify(notification));
+      notifications.push(notification);
     });
   }
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  await client.connect(clientTransport);
-  onTestFinished(async () => {
-    await Promise.allSettled([client.close(), server.close(), session.close()]);
-  });
   return { client, notifications };
 };
 
 itWithCaptureCapability(
-  "keeps capture Evidence on stdout and live status on stderr for a sparse child",
+  "keeps Evidence on stdout and bounded live status on stderr while a child is busy, then quiet",
   async () => {
-    const scenario = await writeScenario("rea-process-progress-sparse-", {
+    const scenario = await writeScenario("rea-process-progress-live-", {
       executable: process.execPath,
       arguments: childScript(
-        "process.stdout.write('SPARSE_CHILD_STARTED\\n'); setTimeout(() => process.stdout.write('SPARSE_CHILD_DONE\\n'), 1600);",
+        "let count = 0; const timer = setInterval(() => { process.stdout.write('BUSY_CHILD_LINE\\n'); count += 1; if (count >= 50) { clearInterval(timer); setTimeout(() => process.stdout.write('QUIET_CHILD_DONE\\n'), 1200); } }, 12);",
       ),
       timeout_ms: 10_000,
       idle_timeout_ms: 10_000,
@@ -246,25 +248,42 @@ itWithCaptureCapability(
       operation: "capture_process_scenario",
       predicate_type: "rea.process-capture",
     });
-    expect(recorded.frames.map(({ data }) => data).join("")).toContain(
-      "SPARSE_CHILD_STARTED",
-    );
-    expect(capture.stderr).not.toContain("SPARSE_CHILD_STARTED");
-    expect(capture.stderr).not.toContain("SPARSE_CHILD_DONE");
+    const terminalText = recorded.frames.map(({ data }) => data).join("");
+    const busyLines = terminalText.split("BUSY_CHILD_LINE").length - 1;
+    expect(busyLines).toBeGreaterThanOrEqual(40);
+    expect(terminalText).toContain("QUIET_CHILD_DONE");
+    expect(capture.stderr).not.toMatch(/BUSY_CHILD_LINE|QUIET_CHILD_DONE/u);
     const updates = capture.lines.map(({ update }) => update);
     assertMonotonic(updates);
     const running = updates.filter(({ phase }) => phase === "running");
-    expect(running.length).toBeGreaterThanOrEqual(3);
-    const elapsed = running.map(({ details }) => details.elapsed_ms);
-    expect(Math.max(...elapsed) - Math.min(...elapsed)).toBeGreaterThanOrEqual(
-      1_000,
+    const quietSpans = running.map(({ details }) => {
+      const since = running.find(
+        (update) => update.details.frames === details.frames,
+      );
+      return details.elapsed_ms - (since ?? { details }).details.elapsed_ms;
+    });
+    expect(Math.max(...quietSpans)).toBeGreaterThanOrEqual(500);
+    expect(running.at(-1)?.details.frames).toBeGreaterThanOrEqual(10);
+    for (const [index, update] of running.entries()) {
+      expect(update.details.frames).toBeLessThanOrEqual(recorded.frames.length);
+      const previous = running[index - 1];
+      if (previous !== undefined)
+        expect(update.details.frames).toBeGreaterThanOrEqual(
+          previous.details.frames,
+        );
+    }
+    assertRateBound(
+      updates.filter(({ terminal }) => terminal !== true).length,
+      updates.at(-1)?.details.elapsed_ms ?? 0,
     );
-    expect(running.every(({ details }) => details.frames <= 2)).toBe(true);
     expect(updates.at(-1)).toMatchObject({
       phase: "cleanup",
       terminal: true,
       details: {
         disposition: "exited",
+        frames: recorded.frames.length,
+        samples: recorded.process_samples.length,
+        interactions: recorded.interaction_events.length,
         owned_process_group: "cleaned",
         terminal_renderer: "cleaned",
         temporary_root: "cleaned",
@@ -275,68 +294,45 @@ itWithCaptureCapability(
 );
 
 itWithCaptureCapability(
-  "bounds stderr progress while a busy child emits many output chunks",
+  "reports startup cleanup coverage when temporary storage is unavailable",
   async () => {
-    const scenario = await writeScenario("rea-process-progress-busy-", {
-      executable: process.execPath,
-      arguments: childScript(
-        "let count = 0; const timer = setInterval(() => { process.stdout.write('BUSY_CHILD_LINE\\n'); count += 1; if (count >= 50) clearInterval(timer); }, 12);",
-      ),
-      timeout_ms: 10_000,
-      idle_timeout_ms: 10_000,
+    const scenario = await writeScenario(
+      "rea-process-progress-prepare-failed-",
+      {
+        executable: process.execPath,
+        arguments: childScript("process.stdout.write('ready\\n')"),
+        timeout_ms: 5_000,
+      },
+    );
+    const missingTempRoot = join(
+      await createTestTempDirectory("rea-process-progress-missing-tmpdir-"),
+      "missing",
+    );
+    const capture = await runCaptureCli(scenario, {
+      env: {
+        TMPDIR: missingTempRoot,
+        TMP: missingTempRoot,
+        TEMP: missingTempRoot,
+        REA_DARWIN_MODULE_CACHE_PATH: join(missingTempRoot, "modules"),
+      },
     });
-    const capture = await runCaptureCli(scenario);
-    expect(capture.exitCode, capture.stderr).toBe(0);
-    const evidence = parseEvidence(JSON.parse(capture.stdout));
-    const recorded = parseProcessCapture(evidence.normalized_result);
-    const occurrences =
-      recorded.frames
-        .map(({ data }) => data)
-        .join("")
-        .split("BUSY_CHILD_LINE").length - 1;
-    expect(occurrences).toBeGreaterThanOrEqual(40);
-    expect(capture.stderr).not.toContain("BUSY_CHILD_LINE");
-    const updates = capture.lines.map(({ update }) => update);
-    assertMonotonic(updates);
-    expect(updates.length).toBeLessThan(occurrences / 2);
-    const nonTerminal = capture.lines.filter(
-      ({ update }) => update.terminal !== true,
-    );
-    assertRateBound(
-      nonTerminal.length,
-      updates.at(-1)?.details.elapsed_ms ?? 0,
-    );
-    expect(
-      Math.max(...updates.map(({ details }) => details.frames)),
-    ).toBeGreaterThanOrEqual(10);
-    expect(updates.at(-1)?.details.owned_process_group).toBe("cleaned");
-  },
-  30_000,
-);
 
-itWithCaptureCapability(
-  "reports timeout cleanup on stderr without changing Evidence shape",
-  async () => {
-    const scenario = await writeScenario("rea-process-progress-timeout-", {
-      executable: process.execPath,
-      arguments: childScript("setInterval(() => undefined, 1000);"),
-      timeout_ms: 700,
-      idle_timeout_ms: 10_000,
+    expect(capture.exitCode).toBe(1);
+    const error = analysisCliErrorEnvelopeSchema.parse(
+      JSON.parse(capture.stdout),
+    );
+    expect(error).toMatchObject({
+      code: "process_capture_failed",
+      details: { execution_failure: expect.stringContaining(missingTempRoot) },
     });
-    const capture = await runCaptureCli(scenario);
-    expect(capture.exitCode, capture.stderr).toBe(0);
-    const evidence = parseEvidence(JSON.parse(capture.stdout));
-    const recorded = parseProcessCapture(evidence.normalized_result);
-    expect(recorded.exit.reason).toBe("timeout");
-    expect(capture.stdout).not.toContain("rea_progress");
-    const updates = capture.lines.map(({ update }) => update);
-    assertMonotonic(updates);
-    expect(updates.at(-1)).toMatchObject({
+    expect(capture.lines.at(-1)?.update).toMatchObject({
       phase: "cleanup",
       terminal: true,
       details: {
-        disposition: "timeout",
-        owned_process_group: "cleaned",
+        disposition: "failed",
+        owned_process_group: "not_required",
+        terminal_renderer: "not_required",
+        temporary_root: "not_required",
       },
     });
   },
@@ -396,7 +392,9 @@ itWithCaptureCapability(
       "capture_process_scenario",
     ).outputSchema.parse(silent.structuredContent);
     expect(
-      evidence.normalized_result.frames.map((frame) => frame.data).join(""),
+      processCaptureResult(evidence)
+        .frames.map((frame) => frame.data)
+        .join(""),
     ).toContain("SILENT_CHILD_OK");
 
     const progress: Array<{
@@ -452,11 +450,14 @@ itWithCaptureCapability(
     const tokenEvidence = toolContract(
       "capture_process_scenario",
     ).outputSchema.parse(captured.structuredContent);
-    expect(
-      tokenEvidence.normalized_result.frames
-        .map((frame) => frame.data)
-        .join(""),
-    ).toContain("TOKEN_CHILD_STARTED");
+    const tokenCapture = processCaptureResult(tokenEvidence);
+    const output = tokenCapture.frames.map((frame) => frame.data).join("");
+    expect(output).toContain("TOKEN_CHILD_STARTED");
+    expect(output).toContain("TOKEN_CHILD_DONE");
+    expect(tokenCapture.exit).toMatchObject({
+      reason: "exited",
+      code: 0,
+    });
   },
   30_000,
 );
@@ -492,7 +493,7 @@ itWithCaptureCapability(
     const timedOutEvidence = toolContract(
       "capture_process_scenario",
     ).outputSchema.parse(timedOut.structuredContent);
-    expect(timedOutEvidence.normalized_result.exit.reason).toBe("timeout");
+    expect(processCaptureResult(timedOutEvidence).exit.reason).toBe("timeout");
     expect(timeoutProgress.every(({ total }) => total === undefined)).toBe(
       true,
     );
@@ -502,8 +503,7 @@ itWithCaptureCapability(
     );
 
     const cancelling = await connectProgressClient(true);
-    // Prepare the SDK's full output-schema cache before timing capture control.
-    await cancelling.client.callTool({ name: "binary_session", arguments: {} });
+    await callOk(cancelling.client, "binary_session");
     const controller = new AbortController();
     const stall = setTimeout(() => controller.abort(), 5_000);
     onTestFinished(() => clearTimeout(stall));
@@ -526,10 +526,10 @@ itWithCaptureCapability(
     );
     try {
       await expect
-        .poll(
-          () =>
-            cancelling.notifications.some((note) => note.includes("running:")),
-          { timeout: 4_000 },
+        .poll(() =>
+          cancelling.notifications.some((note) =>
+            note.params.message?.startsWith("running:"),
+          ),
         )
         .toBe(true);
       controller.abort();
@@ -544,13 +544,14 @@ itWithCaptureCapability(
       controller.abort();
       await completion;
     }
-    await expect
-      .poll(() => cancelling.notifications.join("\n"))
-      .toContain("disposition=cancelled");
-    expect(cancelling.notifications.join("\n")).toContain(
-      "owned_process_group=cleaned",
-    );
-    expect(cancelling.notifications.join("\n")).not.toMatch(
+    const cleanupMessage = () =>
+      cancelling.notifications
+        .map((note) => note.params.message)
+        .find((message) => message?.startsWith("cleanup:"));
+    await expect.poll(cleanupMessage).toBeDefined();
+    expect(cleanupMessage()).toContain("disposition=cancelled");
+    expect(cleanupMessage()).toContain("owned_process_group=cleaned");
+    expect(JSON.stringify(cancelling.notifications)).not.toMatch(
       /setInterval|CHILD/u,
     );
   },

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { FIXTURE_TOOLS, fixtureCommand } from "./fixture-toolchain.mjs";
 
 const execute = promisify(execFile);
 const language = (byteOrder) => {
@@ -15,8 +16,86 @@ const wordHex = (value, byteOrder) => {
   return bytes.toString("hex");
 };
 
-/** Parse only the documented GNU readelf fields needed by our tiny fixture. */
-export function parseMipsReadelf(text, byteOrder) {
+const SOFT_FLOAT_SYMBOLS = [
+  "rea_mips_soft_pick",
+  "rea_mips_soft_wide",
+  "rea_mips_soft_mixed",
+  "rea_mips_soft_struct",
+  "rea_mips_soft_caller",
+];
+
+const OBJECT_TYPES = {
+  exec: { type: 2, header: /^EXEC\b/u, flags: 0x70001001 },
+  rel: { type: 1, header: /^REL\b/u, flags: 0x70001001 },
+  dyn: { type: 3, header: /^DYN\b/u, flags: 0x70001007 },
+};
+
+export function parseMipsReadelfSectionTypes(text) {
+  const counts = [
+    ...text.matchAll(/^\s*Number of section headers:\s*(\d+)\s*$/gmu),
+  ];
+  assert.equal(counts.length, 1, "Missing or ambiguous readelf section count");
+  const sectionCount = Number(counts[0][1]);
+  assert.ok(sectionCount > 0, "Fixture must have a section header table");
+  const sections = [...text.matchAll(/^[ \t]*\[[ \t]*(\d+)\][ \t]+(.+)$/gmu)];
+  assert.equal(
+    sections.length,
+    sectionCount,
+    "Incomplete readelf section table",
+  );
+  return sections.map((section, index) => {
+    assert.equal(Number(section[1]), index, "Ambiguous readelf section index");
+    const columns =
+      /^(?:\S+[ \t]+)?(\S+)[ \t]+[\da-f]{8}[ \t]+[\da-f]+[ \t]+[\da-f]+[ \t]+[\da-f]{2}[ \t]+(?:[A-Za-z]+[ \t]+)?\d+[ \t]+\d+[ \t]+\d+[ \t]*$/u.exec(
+        section[2],
+      );
+    assert.ok(columns !== null, "Malformed readelf section header");
+    return columns[1];
+  });
+}
+
+export function expectedMipsElfProfile(mips) {
+  const abi = mips.abiFlags;
+  assert.ok(abi != null, "Fixture ABI declarations must be inspected");
+  assert.notEqual(
+    mips.gnuAttributes,
+    undefined,
+    "Fixture GNU attributes must be inspected",
+  );
+  return {
+    elf_class: mips.elfClass,
+    byte_order: mips.byteOrder,
+    type: mips.type,
+    flags: mips.flags,
+    gnu_attributes:
+      mips.gnuAttributes === null
+        ? null
+        : { fp_abi: mips.gnuAttributes.fpAbi, msa: mips.gnuAttributes.msa },
+    abi_flags: {
+      version: abi.version,
+      isa_level: abi.isaLevel,
+      isa_revision: abi.isaRevision,
+      gpr_size: abi.gprSize,
+      cpr1_size: abi.cpr1Size,
+      cpr2_size: abi.cpr2Size,
+      fp_abi: abi.fpAbi,
+      isa_extension: abi.isaExtension,
+      ases: abi.ases,
+      flags1: abi.flags1,
+      flags2: abi.flags2,
+    },
+  };
+}
+
+export function parseMipsReadelf(
+  text,
+  byteOrder,
+  floatAbi = "hard",
+  objectType = "exec",
+) {
+  assert.ok(floatAbi === "hard" || floatAbi === "soft");
+  const kind = OBJECT_TYPES[objectType];
+  assert.ok(kind, `Unknown fixture object type ${objectType}`);
   language(byteOrder);
   const field = (expression, label) => {
     const matches = [...text.matchAll(expression)];
@@ -28,10 +107,14 @@ export function parseMipsReadelf(text, byteOrder) {
     field(/^\s*Data:.*?,\s*(little|big) endian\s*$/gmu, "byte order"),
     byteOrder,
   );
-  assert.match(field(/^\s*Type:\s*(.+)$/gmu, "type"), /^EXEC\b/u);
+  assert.match(field(/^\s*Type:\s*(.+)$/gmu, "type"), kind.header);
   assert.match(field(/^\s*Machine:\s*(.+)$/gmu, "machine"), /^MIPS\b/u);
+  assert.ok(
+    !parseMipsReadelfSectionTypes(text).includes("GNU_ATTRIBUTES"),
+    "Fixture unexpectedly declares GNU attributes",
+  );
   const flags = Number(field(/^\s*Flags:\s*(0x[\da-f]+),.*$/gmu, "flags"));
-  assert.equal(flags, 0x70001001, "Fixture ELF flags differ from build intent");
+  assert.equal(flags, kind.flags, "Fixture ELF flags differ from build intent");
   assert.equal(field(/^ISA:\s*(.+)$/gmu, "ISA"), "MIPS32r2");
   const registerSize = (name) => {
     const bits = Number(
@@ -44,8 +127,14 @@ export function parseMipsReadelf(text, byteOrder) {
   const fpAbi = new Map([
     ["Hard float (double precision)", 1],
     ["Hard float (32-bit CPU, Any FPU)", 5],
+    ["Soft float", 3],
   ]).get(fp);
   assert.ok(fpAbi !== undefined, `Unrecognized fixture FP ABI: ${fp}`);
+  assert.equal(
+    fpAbi === 3,
+    floatAbi === "soft",
+    `Fixture FP ABI ${fp} differs from the ${floatAbi}-float build intent`,
+  );
   assert.equal(field(/^ISA Extension:\s*(.+)$/gmu, "ISA extension"), "None");
   assert.equal(field(/^ASEs:\s*\n[ \t]*(.+)$/gmu, "ASEs"), "None");
   const abiFlags = {
@@ -70,13 +159,16 @@ export function parseMipsReadelf(text, byteOrder) {
     ),
   };
   const symbols = {};
-  for (const name of [
-    "rea_mips_entry",
-    "rea_mips_leaf",
-    "rea_mips_probe",
-    "rea_mips_global",
-    "rea_mips_marker",
-  ]) {
+  for (const name of objectType !== "exec"
+    ? []
+    : [
+        "rea_mips_entry",
+        "rea_mips_leaf",
+        "rea_mips_probe",
+        "rea_mips_global",
+        "rea_mips_marker",
+        ...(floatAbi === "soft" ? SOFT_FLOAT_SYMBOLS : []),
+      ]) {
     const value = field(
       new RegExp(
         `^\\s*\\d+:\\s+([\\da-f]+)\\s+\\d+\\s+(?:FUNC|OBJECT)\\s+GLOBAL\\s+\\S+\\s+\\d+\\s+${name}\\s*$`,
@@ -87,28 +179,39 @@ export function parseMipsReadelf(text, byteOrder) {
     symbols[name] = `0x${BigInt(`0x${value}`).toString(16)}`;
   }
   return {
-    mips: { elfClass: 32, byteOrder, type: 2, flags, abiFlags },
+    mips: {
+      elfClass: 32,
+      byteOrder,
+      type: kind.type,
+      flags,
+      abiFlags,
+      gnuAttributes: null,
+    },
     symbols,
   };
 }
 
-/** Independent reader is a bounded test prerequisite, never an REA provider. */
-export async function inspectMipsReadelf(path, byteOrder) {
-  const command = process.env.REA_MIPS_READELF ?? "readelf";
+export async function inspectMipsReadelf(
+  path,
+  byteOrder,
+  floatAbi = "hard",
+  run = execute,
+) {
+  const command = fixtureCommand(FIXTURE_TOOLS.mipsReadelf);
   const options = {
     env: { ...process.env, LC_ALL: "C" },
     timeout: 10000,
     maxBuffer: 1024 * 1024,
   };
-  const version = await execute(command, ["--version"], options);
+  const version = await run(command, ["--version"], options);
   assert.match(
     version.stdout,
     /^GNU readelf\b/u,
     "This lane requires GNU readelf",
   );
-  const result = await execute(
+  const result = await run(
     command,
-    ["-h", "-A", "-s", "-W", path],
+    ["-h", "-A", "-S", "-s", "-W", path],
     options,
   );
   assert.equal(
@@ -117,14 +220,98 @@ export async function inspectMipsReadelf(path, byteOrder) {
     `readelf diagnostics: ${result.stderr}`,
   );
   return {
-    ...parseMipsReadelf(result.stdout, byteOrder),
+    ...parseMipsReadelf(result.stdout, byteOrder, floatAbi),
     command,
     version: version.stdout.split("\n")[0],
     raw: result.stdout,
   };
 }
 
-/** Check effective Ghidra observations, not the requested analysis profile. */
+export async function inspectLegacyMipsReadelf(
+  path,
+  byteOrder,
+  expectedFlags,
+  run,
+) {
+  const command = fixtureCommand(FIXTURE_TOOLS.mipsReadelf);
+  const options = {
+    env: { ...process.env, LC_ALL: "C" },
+    timeout: 10000,
+    maxBuffer: 1024 * 1024,
+  };
+  const version = await run(command, ["--version"], options);
+  assert.match(
+    version.stdout,
+    /^GNU readelf\b/u,
+    "This lane requires GNU readelf",
+  );
+  const header = await run(command, ["-h", "-W", path], options);
+  assert.equal(
+    header.stderr.trim(),
+    "",
+    `readelf diagnostics: ${header.stderr}`,
+  );
+  const field = (expression, label) => {
+    const matches = [...header.stdout.matchAll(expression)];
+    assert.equal(matches.length, 1, `Missing or ambiguous readelf ${label}`);
+    return matches[0][1].trim();
+  };
+  assert.equal(field(/^\s*Class:\s*(.+)$/gmu, "class"), "ELF32");
+  assert.equal(
+    field(/^\s*Data:.*?,\s*(little|big) endian\s*$/gmu, "byte order"),
+    byteOrder,
+  );
+  assert.match(field(/^\s*Type:\s*(.+)$/gmu, "type"), /^EXEC\b/u);
+  assert.match(field(/^\s*Machine:\s*(.+)$/gmu, "machine"), /^MIPS\b/u);
+  const flags = field(/^\s*Flags:\s*(0x[\da-f]+)\b.*$/gmu, "flags");
+  assert.equal(
+    Number(flags),
+    expectedFlags,
+    "Recordless fixture must carry the requested ISA and ABI fields",
+  );
+  const abi = await run(command, ["-A", path], options);
+  assert.equal(abi.stderr.trim(), "", `readelf diagnostics: ${abi.stderr}`);
+  assert.doesNotMatch(
+    abi.stdout,
+    /MIPS ABI Flags Version/u,
+    "GNU readelf still observes an ABI flags declaration in the legacy fixture",
+  );
+  const symbols = await run(command, ["-s", "-W", path], options);
+  assert.equal(
+    symbols.stderr.trim(),
+    "",
+    `readelf diagnostics: ${symbols.stderr}`,
+  );
+  const parsed = {};
+  for (const name of ["rea_mips_entry", "rea_mips_probe", "rea_mips_leaf"]) {
+    const matches = [
+      ...symbols.stdout.matchAll(
+        new RegExp(
+          `^\\s*\\d+:\\s+([\\da-f]+)\\s+\\d+\\s+FUNC\\s+GLOBAL\\s+\\S+\\s+\\d+\\s+${name}\\s*$`,
+          "gmu",
+        ),
+      ),
+    ];
+    assert.equal(
+      matches.length,
+      1,
+      `Missing or ambiguous readelf symbol ${name}`,
+    );
+    parsed[name] = `0x${BigInt(`0x${matches[0][1]}`).toString(16)}`;
+  }
+  return {
+    flags: Number(flags),
+    limitations: [],
+    symbols: parsed,
+    command,
+    version: version.stdout.split("\n")[0],
+    raw: {
+      header: header.stdout,
+      abi: abi.stdout,
+      symbols: symbols.stdout,
+    },
+  };
+}
 export function assertMipsLoadedImage(observations, byteOrder, sha256) {
   assert.equal(observations.language_id, language(byteOrder));
   assert.equal(observations.compiler_spec_id, "default");
@@ -137,7 +324,6 @@ export function assertMipsLoadedImage(observations, byteOrder, sha256) {
   );
 }
 
-/** Verify the exact constant/conditional destination in mips-probe.S. */
 export function assertMipsProbe(move, branch, byteOrder, address) {
   const start = BigInt(address);
   for (const [instruction, offset, word] of [
@@ -174,7 +360,116 @@ export function assertMipsProbe(move, branch, byteOrder, address) {
   );
 }
 
-/** Four bytes must encode the known source-owned global in the declared order. */
 export function assertMipsGlobal(bytes, byteOrder) {
   assert.equal(bytes, wordHex(7, byteOrder));
+}
+
+export function carveMipsElfBeforeSectionTable(bytes, byteOrder) {
+  language(byteOrder);
+  const little = byteOrder === "little";
+  const read16 = (offset) =>
+    little ? bytes.readUInt16LE(offset) : bytes.readUInt16BE(offset);
+  const read32 = (offset) =>
+    little ? bytes.readUInt32LE(offset) : bytes.readUInt32BE(offset);
+  const programOffset = read32(28);
+  const sectionOffset = read32(32);
+  const programCount = read16(44);
+  const sectionCount = read16(48);
+  assert.equal(read16(42), 32);
+  assert.equal(read16(46), 40);
+  assert.ok(sectionCount !== 0 && programCount !== 0xffff);
+  assert.notEqual(read16(50), 0xffff);
+  const cut = sectionOffset - 1;
+  assert.ok(cut >= programOffset + programCount * 32);
+  for (let i = 0; i < programCount; i += 1) {
+    const offset = programOffset + i * 32;
+    assert.ok(read32(offset + 4) + read32(offset + 16) <= cut);
+  }
+  return {
+    bytes: bytes.subarray(0, cut),
+    sectionOffset,
+    reason: `truncated ELF section header table: declared file range ${sectionOffset}..${sectionOffset + sectionCount * 40} exceeds the ${cut}-byte file`,
+  };
+}
+
+const MIPS_REFUSAL_LEADING_BYTES = 16;
+
+export function assertMipsCarvedTargetRefusal(error, path, carve) {
+  assert.equal(error.code, "target_unavailable");
+  const refusal = {
+    path,
+    reason: carve.reason,
+    constraint: "file_format_rejected",
+    file_bytes: carve.bytes.length,
+    leading_bytes: carve.bytes
+      .subarray(0, MIPS_REFUSAL_LEADING_BYTES)
+      .toString("hex"),
+  };
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(error.details).filter(([key]) =>
+        Object.hasOwn(refusal, key),
+      ),
+    ),
+    refusal,
+  );
+}
+
+export function assertMipsSoftFloatStorage(boundaries, byteOrder) {
+  language(byteOrder);
+  const pair = (low, high) =>
+    byteOrder === "little" ? `${high}:4,${low}:4` : `${low}:4,${high}:4`;
+  const expected = {
+    rea_mips_soft_pick: {
+      return: ["float", "v0:4"],
+      parameters: [
+        ["a", "float", "a0:4"],
+        ["b", "float", "a1:4"],
+        ["sel", "int", "a2:4"],
+      ],
+    },
+    rea_mips_soft_wide: {
+      return: ["double", pair("v0", "v1")],
+      parameters: [
+        ["a", "double", pair("a0", "a1")],
+        ["sel", "int", "a2:4"],
+      ],
+    },
+    rea_mips_soft_mixed: {
+      return: ["double", pair("v0", "v1")],
+      parameters: [
+        ["i", "int", "a0:4"],
+        ["d", "double", pair("a2", "a3")],
+        ["f", "float", "Stack[0x10]:4"],
+        ["e", "double", "Stack[0x18]:8"],
+      ],
+    },
+    rea_mips_soft_struct: {
+      return: ["rea_mips_soft_pair *", "v0:4"],
+      parameters: [
+        ["__return_storage_ptr__", "rea_mips_soft_pair *", "a0:4 (auto)"],
+        ["scale", "float", "a1:4"],
+        ["sel", "int", "a2:4"],
+      ],
+    },
+  };
+  assert.deepEqual(
+    Object.keys(boundaries).sort(),
+    Object.keys(expected).sort(),
+  );
+  for (const [name, want] of Object.entries(expected)) {
+    const boundary = boundaries[name];
+    assert.deepEqual(
+      [boundary.return_type.data_type, boundary.return_type.storage],
+      want.return,
+      `${name} return storage`,
+    );
+    assert.deepEqual(
+      [...boundary.parameters]
+        .sort((left, right) => left.ordinal - right.ordinal)
+        .map((item) => [item.name, item.data_type, item.storage]),
+      want.parameters,
+      `${name} parameter storage`,
+    );
+  }
 }

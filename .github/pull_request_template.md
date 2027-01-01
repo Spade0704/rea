@@ -1,79 +1,38 @@
-<!--
-PR title: type(optional-scope): imperative outcome
-The title becomes the squash-merge commit subject and generated changelog entry.
--->
+<!-- Use a Conventional Commit title, such as docs(cli): fix the setup command. -->
 
-## Summary
+## Change
 
-<!-- What user, agent, or maintainer problem does this solve? Link the issue
-with "Fixes #123" when applicable. Keep the prior behavior, expected contract,
-and new behavior understandable without private context. -->
+<!-- State the problem, the expected behavior, and the change. Link the related
+issue or discussion. For overlapping work, link the active PR or landed fix. -->
 
-## Problem and expected behavior
+## Scope and impact
 
-<!-- For fixes, give the smallest trigger and violated invariant. For features,
-describe the use case and observable outcome. -->
+<!-- Describe affected CLI/MCP contracts, Evidence, platform support, packages,
+and breaking changes when relevant. For target interaction, describe inputs,
+authority, side effects, resource bounds, and cleanup. Mark unknowns. -->
 
-## Change and scope
+Follow the [contribution scope](https://github.com/morluto/rea/blob/main/CONTRIBUTING.md#contribution-scope).
+Link the maintainer decision for a new provider or a change involving target
+execution, injection, mutation, or protection recovery. Resolve material
+questions of scope, authority, side effects, and verification before merge.
 
-<!-- Explain the chosen approach, why it fits REA's architecture, and what is
-intentionally not included. -->
+<!-- CI generates docs/public/product-catalog.json and skills/. Edit their
+source contracts and authored skills. -->
 
-## Contract and boundary impact
+## Verification
 
-<!-- Complete the applicable lines; use "none" or "not applicable" explicitly. -->
+<!-- List checks you ran and their results. Include the smallest useful evidence,
+such as a base reproduction and regression, CLI/MCP output, or a rendered docs
+check. Identify relevant real-provider coverage and gaps. -->
 
-- Semantic owner and earliest changed stage:
-- CLI and MCP/tool-catalog contract:
-- Provider, bridge, target-format, or platform compatibility:
-- Evidence, artifact, provenance, or reconstruction contract:
-- Process execution, authorization, cleanup, or containment impact:
-- Generated metadata (`docs/public/product-catalog.json`), package, or installation impact (CI generates and validates ignored catalogs and `skills/`; edit authored instructions in `.agents/skills/reverse-engineer-anything/` and never commit build outputs):
+For code changes, use the applicable [boundary and lifecycle regressions](https://github.com/morluto/rea/blob/main/docs/development/testing.md#boundary-regressions).
 
-## Evidence and regression coverage
+## Author readiness
 
-<!-- State whether evidence is executed, source-derived, or proposed. For fixes,
-explain how the regression would fail on the affected base revision when practical. -->
+<!-- See CONTRIBUTING.md#pull-request-ownership-and-readiness. -->
 
-- Tests added or updated:
-- Base reproduction or other evidence:
-- User-visible CLI/MCP output (if applicable):
-- Remaining proof gaps:
+Human owner: <!-- @GitHub-handle -->
 
-For evidence-bearing changes:
-
-- [ ] Observed, derived, and inferred claims remain distinguishable.
-- [ ] Artifact identity, source provenance, and failed attempts remain preserved.
-- [ ] Unsupported, incomplete, unavailable, or uncertain outcomes remain visible.
-
-## Validation performed
-
-<!-- List only commands that actually ran, with observed results. Include the
-relevant real-provider or platform workflow, or explain why it was unavailable. -->
-
-- `command` — result
-
-## Compatibility, safety, and release
-
-<!-- Call out breaking changes, migrations, package effects, platform/provider
-limits, security/privacy/containment implications, and meaningful proof gaps. -->
-
-- Breaking changes or migration steps:
-  <!-- For ! / BREAKING CHANGE: show a previously valid call/configuration,
-  its new behavior and migration, and why compatibility/deprecation cannot
-  preserve it. Every release increments minor, including breaking changes;
-  keep breaking markers and migration notes so callers can assess compatibility.
-  See docs/releasing.md. -->
-- Real Hopper/Ghidra, browser, or OS coverage:
-- Package or release metadata impact:
-- Security, privacy, process, or containment review:
-
-## Review checklist
-
-- [ ] This PR addresses a concrete problem or an agreed enhancement.
-- [ ] The PR has one focused outcome and the title follows `type(scope): outcome`.
-- [ ] Related issue is linked, or the reason for not linking one is stated above.
-- [ ] Tests cover changed observable behavior and meaningful failure paths.
-- [ ] Owning docs, contracts, and generated metadata are updated where needed.
-- [ ] User-visible CLI/MCP changes include representative output.
-- [ ] I checked the final diff for secrets, unrelated cleanup, and unsupported claims.
+- [ ] I reviewed the final diff and relevant existing code, understand the change and its edge cases, and take responsibility for the complete PR, including AI-assisted work.
+- [ ] I checked the evidence above, confirmed it supports the current change, and recorded meaningful validation gaps.
+- [ ] I declare this PR ready for initial maintainer review.

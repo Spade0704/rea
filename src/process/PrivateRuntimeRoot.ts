@@ -1,56 +1,37 @@
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { HOST_PLATFORM } from "../platform/HostPlatform.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { WindowsPrivateRuntime } from "../windows/WindowsPrivateRuntime.js";
+import { PrivateRuntimeRootUnavailableError } from "../domain/privateRuntimeRootUnavailableError.js";
 
 import {
   windowsNativeCapabilities,
   type WindowsNativeCapability,
 } from "./WindowsAuthority.js";
 
-/** Filesystem coordinates for one provider-owned private runtime directory. */
 export interface PrivateRuntimeRootOptions {
   readonly parent?: string;
   readonly prefix?: string;
-  /** Platform override used by deterministic boundary tests. */
   readonly platform?: NodeJS.Platform;
 }
 
-/** Provider-neutral security status for one runtime-root implementation. */
 export type PrivateRuntimeRootCapability =
   | WindowsNativeCapability
   | {
       readonly available: true;
       readonly reason: null;
-      readonly proof: "posix-mode-0700";
+      readonly proof: "posix-mkdtemp-owner-only";
     };
 
-/** Report whether this process can establish a private runtime root. */
 export const privateRuntimeRootCapability = (
-  platform: NodeJS.Platform = process.platform,
+  platform: NodeJS.Platform,
 ): PrivateRuntimeRootCapability =>
   platform === "win32"
     ? windowsNativeCapabilities(platform).private_runtime_dacl
-    : { available: true, reason: null, proof: "posix-mode-0700" };
+    : { available: true, reason: null, proof: "posix-mkdtemp-owner-only" };
 
-/** Expected failure when a runtime root's privacy boundary is unavailable. */
-export class PrivateRuntimeRootUnavailableError extends Error {
-  readonly code = "private-runtime-root-authority-unavailable";
-
-  constructor(message: string) {
-    super(message);
-    this.name = "PrivateRuntimeRootUnavailableError";
-  }
-}
-
-/**
- * Owns a private temporary runtime root and removes it idempotently.
- *
- * Protocol adapters decide what belongs inside the directory; this primitive
- * establishes a private filesystem boundary on POSIX and deterministic cleanup.
- * Windows privacy requires the separately verified native DACL boundary.
- */
 export class PrivateRuntimeRoot {
   #closePromise: Promise<void> | undefined;
 
@@ -59,14 +40,15 @@ export class PrivateRuntimeRoot {
     private readonly windowsRuntime?: WindowsPrivateRuntime,
   ) {}
 
-  /** Allocate a new private runtime root without performing protocol work. */
   static async create(
     options: PrivateRuntimeRootOptions = {},
   ): Promise<PrivateRuntimeRoot> {
-    const platform = options.platform ?? process.platform;
+    const platform = options.platform ?? HOST_PLATFORM.platform;
     const capability = privateRuntimeRootCapability(platform);
     if (!capability.available)
-      throw new PrivateRuntimeRootUnavailableError(capability.reason);
+      throw new PrivateRuntimeRootUnavailableError(capability.reason, {
+        retryable: capability.retryable === true,
+      });
     if (platform === "win32") {
       const runtime = WindowsPrivateRuntime.create(
         options.parent ?? tmpdir(),
@@ -74,22 +56,13 @@ export class PrivateRuntimeRoot {
       );
       return new PrivateRuntimeRoot(runtime.observation.path, runtime);
     }
-    const path = await mkdtemp(
-      join(options.parent ?? tmpdir(), options.prefix ?? "rea-provider-"),
-    );
-    try {
-      await chmod(path, 0o700);
-      return new PrivateRuntimeRoot(path);
-    } catch (cause: unknown) {
-      await rm(path, { recursive: true, force: true });
-      throw cause;
-    }
+    const selectedParent = options.parent ?? tmpdir();
+    await stat(selectedParent === "" ? selectedParent : `${selectedParent}/.`);
+    const parent = await realpath(selectedParent);
+    const path = await mkdtemp(join(parent, options.prefix ?? "rea-provider-"));
+    return new PrivateRuntimeRoot(path);
   }
 
-  /**
-   * Remove the runtime root; concurrent callers share one attempt. A failed
-   * attempt is not cached, so a later close retries the removal.
-   */
   close(): Promise<void> {
     this.#closePromise ??= (
       this.windowsRuntime === undefined

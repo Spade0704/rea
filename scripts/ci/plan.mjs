@@ -1,198 +1,252 @@
-import { execFileSync } from "node:child_process";
-import { appendFileSync } from "node:fs";
-import { matchesGlob } from "node:path";
-import { SCOPES } from "./scopes.mjs";
+import { appendFileSync, writeFileSync } from "node:fs";
 
-const flags = [
-  "code",
-  "runtime",
-  "package",
-  "apple",
-  "fixtures",
-  "readiness",
-  "docs",
-  "workflows",
-  ...Object.keys(SCOPES),
-];
-// Actionlint validates workflow syntax only. The semantic suite asserts these
-// workflows' release, publication and self-hosted runner safeguards.
-const GUARDED_WORKFLOWS = new Set([
-  ".github/workflows/release.yml",
-  ".github/workflows/real-ghidra-windows.yml",
-]);
-// Sources compiled by build-conformance-fixtures.mjs. The readiness journey
-// analyzes the built C fixture as well as its own applications.
-const FIXTURE_SOURCES = [
-  "tests/conformance/c/**",
-  "tests/conformance/napi/**",
-  "tests/conformance/objc/**",
-  "tests/conformance/swift/**",
-  "tests/conformance/versions/**",
-];
-const READINESS_SOURCES = ["tests/conformance/readiness/**"];
-const matchesAny = (file, patterns) =>
-  patterns.some((pattern) => matchesGlob(file, pattern));
-const selected = Object.fromEntries(flags.map((flag) => [flag, false]));
-const reasons = [];
-const full = (reason) => {
-  for (const flag of flags) selected[flag] = true;
-  reasons.push(reason);
-};
-const git = (...args) =>
-  execFileSync("git", args, { encoding: "utf8" }).trimEnd();
-function classifyPackage(base, head) {
-  const before = JSON.parse(git("show", `${base}:package.json`));
-  const after = JSON.parse(git("show", `${head}:package.json`));
-  const { scripts: beforeScripts, ...beforeRest } = before;
-  const { scripts: afterScripts, ...afterRest } = after;
-  if (JSON.stringify(beforeRest) !== JSON.stringify(afterRest)) {
-    full("Package metadata or dependencies changed");
-    return;
-  }
-  selected.code = true;
-  const changed = [
-    ...new Set([
-      ...Object.keys(beforeScripts ?? {}),
-      ...Object.keys(afterScripts ?? {}),
-    ]),
-  ].filter((key) => beforeScripts?.[key] !== afterScripts?.[key]);
-  for (const script of changed) {
-    if (
-      /^(test(?::|$)|check(?::|$)|lint(?::|$)|format(?::|$)|knip$|jscpd$)/.test(
-        script,
-      )
-    )
-      continue;
-    if (
-      ["compile:termux", "build:termux", "build:termux:run"].includes(script)
-    ) {
-      selected.workflows = true;
-      reasons.push(
-        `Android build script changed; real Android verification remains manual: ${script}`,
-      );
-      continue;
-    }
-    // Verify scripts own provider setup as well as execution. Reuse their
-    // existing source-file ownership rather than maintaining a second map.
-    const entrypoint = (command) =>
-      /^(?:npm run build:cached && )?node (scripts\/[\w/-]+\.mjs)(?: [\w./=-]+)*$/.exec(
-        command ?? "",
-      )?.[1];
-    const beforeEntry = entrypoint(beforeScripts?.[script]);
-    const afterEntry = entrypoint(afterScripts?.[script]);
-    const entries = [beforeEntry, afterEntry].filter(Boolean);
-    const simple =
-      (!beforeScripts?.[script] || beforeEntry) &&
-      (!afterScripts?.[script] || afterEntry);
-    const scriptOwners =
-      simple &&
-      entries.every((entry) =>
-        Object.values(SCOPES).some((patterns) => patterns.includes(entry)),
-      )
-        ? Object.entries(SCOPES)
-            .filter(([, patterns]) =>
-              entries.some((entry) => patterns.includes(entry)),
-            )
-            .map(([owner]) => owner)
-        : [];
-    if (scriptOwners.length)
-      for (const owner of scriptOwners) selected[owner] = true;
-    else full(`Shared or unknown package script: ${script}`);
-  }
+import {
+  BUILT_TEST_PROJECTS,
+  LINUX_X64_BUILT_TEST_FILES,
+  projectForTest,
+} from "../lib/test-projects.mjs";
+import { planChanges } from "./change-plan.mjs";
+import { gitRepository } from "./git-repository.mjs";
+import { CI_FLAGS as flags, testShardJob } from "./lanes.mjs";
+import {
+  CI_CHANGE_SCOPE_TEST,
+  CURATED_WINDOWS_TEST,
+  WINDOWS_PACKAGE_TESTS,
+} from "./scopes.mjs";
+import { summaryTextLine } from "./summary-text.mjs";
+import { SELECTION_CAP, linuxX64TestShards } from "./test-plan.mjs";
+import {
+  additionalCheckoutTests,
+  builtTestResourceRules,
+  providerCoverageTests,
+  testCheckout,
+  testResourceRules,
+  workflowCheckoutTests,
+} from "./test-selection.mjs";
+
+const builtTestPatterns = BUILT_TEST_PROJECTS.flatMap(({ include }) => include);
+
+async function sourceTestCheckout() {
+  return testCheckout(
+    [
+      ...testResourceRules((test) => projectForTest(test).group === "source"),
+      ...builtTestPatterns.map((pattern) => "!/" + pattern),
+    ],
+    (await providerCoverageTests()).filter((path) => path.startsWith("tests/")),
+  );
 }
 
-const event = process.env.GITHUB_EVENT_NAME;
-let files = [];
-if (
-  event === "push" ||
-  event === "schedule" ||
-  event === "workflow_dispatch" ||
-  process.env.CI_FULL === "true"
-) {
-  full("Full baseline requested by event or ci:full label");
-} else if (event === "pull_request") {
-  const base = git("merge-base", process.env.BASE_SHA, process.env.HEAD_SHA);
-  const head = process.env.HEAD_SHA;
-  // Disable rename detection so both the removed and added paths participate.
-  files = git("diff", "--name-only", "--no-renames", "-z", base, head)
-    .split("\0")
-    .filter(Boolean);
-  for (const file of files) {
+async function selectedTestCheckout(files, listTests, rules = []) {
+  const additional = await additionalCheckoutTests(files, listTests);
+  return testCheckout(["!/**/*.test.ts", ...rules], [...files, ...additional]);
+}
+
+async function testCheckouts(plan, repository, windowsCandidates) {
+  const { tier, code, testSelection } = plan;
+  let tests;
+  const listTests = () =>
+    (tests ??= repository
+      .listFiles("HEAD", ["src", "tests"])
+      .filter((path) => path.endsWith(".test.ts")));
+  const checkouts = {
+    test_shard_checkout: "",
+    test_source_checkout: "",
+    test_report_checkout: "",
+    test_x64_checkout: "",
+    test_windows_checkout: "",
+    test_windows_package_checkout:
+      plan.package && repository.regularFilesAtHead(WINDOWS_PACKAGE_TESTS)
+        ? testCheckout(
+            [
+              "!/CHANGELOG.md",
+              "!/docs/**",
+              "/docs/getting-started/portable-windows.md",
+              "!/scripts/*/",
+              "/scripts/lib/",
+              "!/src/**/*.fixture.ts",
+              "!/**/*.test.ts",
+              "!/tests/*/",
+              "/tests/support/",
+              "/tests/fixtures/*.ts",
+            ],
+            WINDOWS_PACKAGE_TESTS,
+          )
+        : "",
+  };
+  if (windowsCandidates.mode === "selected") {
+    const { files } = windowsCandidates;
     if (
-      /^(README(?:_[^/]+)?\.md|AGENTS\.md|CONTRIBUTING\.md)$/.test(file) ||
-      file.startsWith("docs/")
-    ) {
-      selected.docs = true;
-      continue;
-    }
-    if (/^(src|tests)\/.*\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file)) {
-      selected.code = true;
-      continue;
-    }
-    const owners = Object.entries(SCOPES)
-      .filter(([, patterns]) =>
-        patterns.some((pattern) => matchesGlob(file, pattern)),
-      )
-      .map(([owner]) => owner);
-    for (const owner of owners) selected[owner] = true;
-    if (
-      file.startsWith(".github/workflows/") ||
-      file === ".github/actionlint.yaml"
-    ) {
-      selected.workflows = true;
-      if (GUARDED_WORKFLOWS.has(file)) selected.code = true;
-      if (file !== ".github/workflows/ci.yml") continue;
-    }
-    if (owners.length === 1 && owners[0] === "website") continue;
-    if (/^src\/(contracts|domain)\//.test(file)) selected.docs = true;
-    if (file === "package.json") {
-      classifyPackage(base, head);
-      continue;
-    }
-    selected.code = true;
-    if (matchesAny(file, FIXTURE_SOURCES)) {
-      selected.fixtures = true;
-      selected.readiness = true;
-    }
-    if (matchesAny(file, READINESS_SOURCES)) selected.readiness = true;
-    if (file.startsWith("tests/")) continue;
-    if (
-      /^(src\/process\/|src\/filesystem\/|src\/contracts\/tool|src\/server\/createServer|src\/cli\.ts|scripts\/ci\/)/.test(
-        file,
-      )
-    ) {
-      full(`Shared boundary: ${file}`);
-    } else if (owners.length) {
-      if (file.startsWith("src/") || file.startsWith("bridge/"))
-        selected.runtime = true;
-    } else {
-      full(`Unclassified input: ${file}`);
-    }
+      (plan.package || files.length > 0) &&
+      (files.length === 0 || repository.regularFilesAtHead(files))
+    )
+      checkouts.test_windows_checkout = await selectedTestCheckout(
+        plan.package ? [CURATED_WINDOWS_TEST, ...files] : files,
+        listTests,
+      );
   }
-} else throw new Error(`Unsupported CI event: ${event}`);
-selected.runtime ||= selected.package;
-const linux = { os: "ubuntu-latest", platform: "linux", architecture: "x64" };
-const matrix = {
-  include: selected.package
-    ? [
-        linux,
-        { os: "ubuntu-24.04-arm", platform: "linux", architecture: "arm64" },
-        { os: "macos-15", platform: "darwin", architecture: "arm64" },
-        { os: "macos-15-intel", platform: "darwin", architecture: "x64" },
-      ]
-    : [linux],
-};
-const plan = { ...selected, matrix, files, reasons };
-if (process.env.GITHUB_OUTPUT)
+  if (tier !== "fast" || !code) return checkouts;
+  if (testSelection.mode === "full") {
+    const checked = workflowCheckoutTests(
+      [CI_CHANGE_SCOPE_TEST, CURATED_WINDOWS_TEST],
+      listTests,
+    );
+    const inherited = builtTestResourceRules();
+    checkouts.test_shard_checkout = testCheckout(
+      [
+        ...inherited,
+        "!/**/*.test.ts",
+        ...builtTestPatterns.map((pattern) => "/" + pattern),
+      ],
+      checked.filter((path) => projectForTest(path).group === "source"),
+    );
+    checkouts.test_source_checkout = await sourceTestCheckout();
+    checkouts.test_x64_checkout = testCheckout(
+      [
+        "!/**/*.test.ts",
+        ...testResourceRules(
+          (test) => LINUX_X64_BUILT_TEST_FILES.includes(test),
+          inherited,
+        ),
+      ],
+      LINUX_X64_BUILT_TEST_FILES,
+    );
+    return checkouts;
+  }
+  const { files } = testSelection;
+  const report = testCheckout(["!/src/*/", "!/tests/*/"], files);
+  if (!report || !repository.regularFilesAtHead(files)) return checkouts;
+  checkouts.test_report_checkout = report;
+  checkouts.test_shard_checkout = await selectedTestCheckout(
+    files,
+    listTests,
+    testResourceRules((test) => files.includes(test)),
+  );
+  return checkouts;
+}
+
+const repository = gitRepository(process.cwd(), {
+  prefetch: process.env.CI_PREFETCH_SOURCES === "true",
+});
+const plan = planChanges(
+  {
+    event: process.env.GITHUB_EVENT_NAME,
+    full: process.env.CI_FULL === "true",
+    skipFull: process.env.CI_SKIP_FULL === "true",
+    pushWarmOnly: process.env.CI_PUSH_WARM_ONLY === "true",
+    scheduleFast: process.env.CI_SCHEDULE_FAST === "true",
+    base: process.env.BASE_SHA,
+    head: process.env.HEAD_SHA,
+    commentMerge: process.env.CI_COMMENT_MERGE,
+    workflowMerge: process.env.CI_WORKFLOW_MERGE,
+    baselineReason: process.env.BASELINE_REASON,
+  },
+  repository,
+);
+const {
+  tier,
+  matrix,
+  reasons,
+  testSelection,
+  testShards,
+  typedLintFiles,
+  windowsTestFiles,
+} = plan;
+// Candidate files are diagnostic only. Keep them out of the active selection
+// output shared by every test job and by the required gate.
+const { shadowFiles, ...activeSelection } = testSelection;
+let recordedShadow = false;
+if (
+  shadowFiles &&
+  process.env.CI_RECORD_TEST_SHADOW === "true" &&
+  process.env.GITHUB_SHA
+) {
+  try {
+    writeFileSync(
+      repository.gitPath("test-selection-shadow.json"),
+      JSON.stringify({
+        version: 1,
+        sha: process.env.GITHUB_SHA,
+        files: shadowFiles,
+      }),
+      { flag: "wx" },
+    );
+    recordedShadow = true;
+  } catch (error) {
+    console.warn("Could not record the test selection prediction:", error);
+  }
+}
+const selected = Object.fromEntries(flags.map((flag) => [flag, plan[flag]]));
+const windowsCandidates =
+  windowsTestFiles.length > SELECTION_CAP
+    ? {
+        version: activeSelection.version,
+        mode: "full",
+        reason: "Windows test candidates exceed the selection cap",
+      }
+    : {
+        version: activeSelection.version,
+        mode: "selected",
+        reason: "Affected Windows test candidates",
+        files: windowsTestFiles,
+        shards: 1,
+      };
+if (process.env.GITHUB_OUTPUT) {
+  const checkouts = await testCheckouts(plan, repository, windowsCandidates);
+  const independentSourceShard =
+    testSelection.mode === "selected" &&
+    testSelection.shards === 1 &&
+    checkouts.test_shard_checkout !== "" &&
+    plan.package === false &&
+    plan.apple === false &&
+    plan.appleTestFiles.length === 0 &&
+    windowsTestFiles.length === 0 &&
+    testSelection.files.every(
+      (file) => projectForTest(file).group === "source",
+    );
   appendFileSync(
     process.env.GITHUB_OUTPUT,
-    Object.entries({ ...selected, matrix: JSON.stringify(matrix) })
+    Object.entries({
+      ...selected,
+      tier,
+      matrix: JSON.stringify(matrix),
+      test_selection: JSON.stringify(activeSelection),
+      windows_suites: JSON.stringify(plan.windowsSuites),
+      windows_test_candidates: windowsTestFiles.length
+        ? JSON.stringify(windowsCandidates)
+        : "",
+      confirm_apple_tests: plan.appleTestFiles.length > 0,
+      apple_test_selection: plan.appleTestFiles.length
+        ? JSON.stringify({
+            version: activeSelection.version,
+            mode: "selected",
+            reason: "Tests that may be gated to macOS",
+            files: plan.appleTestFiles,
+            shards: 1,
+          })
+        : "",
+      select_apple_packaged_tests: plan.selectApplePackagedTests,
+      apple_suites: JSON.stringify(plan.appleSuites),
+      advertised_schema_checks: plan.advertisedSchemaChecks,
+      test_shadow: recordedShadow,
+      test_mode: testSelection.mode,
+      test_shards: JSON.stringify(testShards),
+      ...checkouts,
+      test_x64_shards: JSON.stringify(linuxX64TestShards(tier, testSelection)),
+      test_shard_job: testShardJob(
+        process.env.GITHUB_EVENT_NAME,
+        tier,
+        testSelection.mode,
+        independentSourceShard,
+      ),
+      typed_lint_files: JSON.stringify(typedLintFiles),
+    })
       .map(([key, value]) => `${key}=${value}\n`)
       .join(""),
   );
+}
 if (process.env.GITHUB_STEP_SUMMARY)
   appendFileSync(
     process.env.GITHUB_STEP_SUMMARY,
-    `### Selected CI lanes\n\n${flags.filter((flag) => selected[flag]).join(", ") || "Formatting only"}\n\n${reasons.join("\n\n")}\n`,
+    `### Selected CI lanes (${tier})\n\n${flags.filter((flag) => selected[flag]).join(", ") || "Formatting only"}\n\n${reasons.map(summaryTextLine).join("\n\n")}\n\nPortable tests (${testSelection.mode}): ${summaryTextLine(testSelection.reason)}\n`,
   );
-console.log(JSON.stringify(plan));
+console.log(JSON.stringify({ ...plan, testSelection: activeSelection }));

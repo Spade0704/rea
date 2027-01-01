@@ -1,20 +1,52 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { ArtifactResourceScope } from "../dist/resources/ArtifactResourceScope.js";
+import { AnalysisCleanupLease } from "../dist/resources/AnalysisCleanupLease.js";
+import { newPlaywrightCdpSession } from "../dist/browser/PlaywrightCdpSession.js";
 import { startBrowserVerifierSite } from "./fixtures/browser-verifier-site.mjs";
 import { verifyBrowserDomDestinations } from "./lib/browser-dom-destinations-e2e.mjs";
+import { withVerifierCleanup } from "./lib/verifier-cleanup.mjs";
+import { requireOrdinaryWindowsVerifierCaller } from "./lib/windows-ordinary-user-verifier.mjs";
+import { importVerifierSource } from "./lib/verifier-source-loader.mjs";
+import { VerifierFixture } from "./lib/verifier-fixture.mjs";
 
 const executable = process.env.REA_BROWSER_EXECUTABLE;
 if (!executable)
   throw new Error("verify:browser:dom requires REA_BROWSER_EXECUTABLE");
-const profile = await mkdtemp(join(tmpdir(), "rea-browser-dom-"));
-const site = await startBrowserVerifierSite();
+await requireOrdinaryWindowsVerifierCaller();
+const { waitForBrowserDevtoolsPort } = await importVerifierSource(
+  new URL("./lib/browser-process-startup.mts", import.meta.url).href,
+  import.meta.url,
+);
+let profileFixture;
+let profile;
+let site;
 let context;
 let report;
-try {
+const browserResources = new ArtifactResourceScope();
+await withVerifierCleanup(async () => {
+  profileFixture = await VerifierFixture.open({
+    prefix: "rea-browser-dom-",
+    private: false,
+  });
+  profile = profileFixture.path;
+  browserResources.retain({
+    kind: "lease",
+    resource: profile,
+    lease: AnalysisCleanupLease.forCloseOwner(
+      {
+        close: async () => {
+          await context?.close();
+          context = undefined;
+          await profileFixture.release();
+        },
+      },
+      profile,
+    ),
+  });
+  site = await startBrowserVerifierSite();
   context = await chromium.launchPersistentContext(profile, {
     executablePath: executable,
     headless: true,
@@ -30,12 +62,20 @@ try {
     ),
   );
   assert.deepEqual(native, Array(4).fill(page.url()));
-  const session = await context.newCDPSession(page);
+  const session = await newPlaywrightCdpSession(
+    context,
+    page,
+    "inspect_web_page",
+  );
   const { targetInfo } = await session.send("Target.getTargetInfo");
   await session.detach();
-  const [port] = (
-    await readFile(join(profile, "DevToolsActivePort"), "utf8")
-  ).split("\n");
+  const browser = context.browser();
+  assert.ok(browser);
+  const port = await waitForBrowserDevtoolsPort({
+    executable,
+    browser,
+    activePortPath: join(profile, "DevToolsActivePort"),
+  });
   const result = await verifyBrowserDomDestinations(
     {
       cdp_endpoint: `http://127.0.0.1:${port}`,
@@ -46,13 +86,9 @@ try {
   );
   report = {
     ...result,
-    browser: context.browser().version(),
+    browser: browser.version(),
     native_oracle: true,
     verified: true,
   };
-} finally {
-  await context?.close();
-  await site.close();
-  await rm(profile, { recursive: true, force: true });
-}
+}, [() => browserResources.close(), () => site?.close()]);
 process.stdout.write(`${JSON.stringify(report)}\n`);

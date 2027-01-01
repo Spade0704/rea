@@ -1,19 +1,26 @@
-import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
+import { fixedAnalysisMcpConnector } from "../../fixtures/fixedAnalysisMcpConnector.js";
+import { structured } from "../../support/mcp/toolResult.js";
+import { describeToolPrerequisite } from "../../../src/contracts/toolAvailability.js";
+import { connectFixtureClient } from "../../support/mcp/mcpFixture.js";
+import {
+  canonicalOutputSchema,
+  withCanonicalOutputSchema,
+} from "../../fixtures/canonicalOutputSchema.js";
 import { ok as resultOk } from "../../../src/domain/result.js";
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import type { CallToolResult } from "@modelcontextprotocol/server";
 import { afterEach, expect, it } from "vitest";
-import { z } from "zod";
 
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
-import type {
-  AnalysisClient,
-  AnalysisOperationPort,
-} from "../../../src/application/AnalysisProvider.js";
+import type { AnalysisClient } from "../../../src/ports/AnalysisProvider.js";
 import { observed as ok } from "../../fixtures/analysisExecution.js";
 import { createServer } from "../../../src/server/createServer.js";
-import { TOOL_CONTRACTS } from "../../../src/contracts/toolContracts.js";
-import { toolAvailability } from "../../../src/contracts/toolOutputSchemaPrimitives.js";
+import { advertiseTool } from "../../../src/contracts/advertisedTool.js";
+import { advertisedInputJsonSchema } from "../../../src/contracts/toolSchemaMetadata.js";
+import {
+  TOOL_CONTRACTS,
+  toolContract,
+} from "../../../src/contracts/toolContracts.js";
+import { expandToolAvailability } from "../../../src/contracts/toolOutputSchemaPrimitives.js";
+import { advertisedToolPresentation } from "../../../src/contracts/mcpSchemaPresentation.js";
 
 const resources: Array<{ close(): Promise<void> }> = [];
 
@@ -23,29 +30,7 @@ afterEach(async () => {
   );
 });
 
-const connect = async (analysis: AnalysisOperationPort) => {
-  const server = createServer({ kind: "fixed", analysis });
-  const client = new Client({
-    name: "integration-test",
-    version: "1.0.0",
-  });
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
-  resources.push(client, server);
-  await server.connect(serverTransport);
-  await client.connect(clientTransport);
-  return client;
-};
-
-const structured = (result: CallToolResult): Record<string, unknown> => {
-  if (result.isError === true) return parseMcpToolError(result);
-  if (
-    typeof result.structuredContent !== "object" ||
-    result.structuredContent === null
-  )
-    throw new Error("missing structured result");
-  return Object.fromEntries(Object.entries(result.structuredContent));
-};
+const connect = fixedAnalysisMcpConnector(resources, "integration-test");
 
 it("executes a realistic workflow: list methods, decompile selected, get xrefs", async () => {
   const client = await connect({
@@ -65,7 +50,7 @@ it("executes a realistic workflow: list methods, decompile selected, get xrefs",
         case "xrefs":
           return Promise.resolve(ok(["0x1000"]));
         default:
-          return Promise.resolve(ok(null));
+          throw new Error(`Unexpected analysis operation: ${name}`);
       }
     },
   });
@@ -108,29 +93,32 @@ it("advertises the complete currently available inventory with a session", async
       }) satisfies AnalysisClient,
   );
   const server = createServer({ kind: "session", session });
-  const client = new Client({
-    name: "integration-test",
-    version: "1.0.0",
-  });
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
-  resources.push(client, server);
-  await server.connect(serverTransport);
-  await client.connect(clientTransport);
+  const client = await connectFixtureClient(
+    server,
+    {
+      name: "integration-test",
+      version: "1.0.0",
+    },
+    resources,
+  );
 
   const listed = await client.listTools();
   const names = listed.tools.map((t) => t.name);
-  const status = structured(
-    await client.callTool({
-      name: "binary_session",
-      arguments: {},
-    }),
+  const sessionTool = listed.tools.find(
+    ({ name }) => name === "binary_session",
   );
-  const inventory = z
-    .object({
-      result: z.object({ tool_availability: z.array(toolAvailability) }),
-    })
-    .parse(status).result.tool_availability;
+  if (sessionTool === undefined)
+    throw new Error("Missing advertised binary_session tool");
+  const status = structured(
+    await client.callTool(
+      { name: "binary_session", arguments: {} },
+      { toolDefinition: withCanonicalOutputSchema(sessionTool) },
+    ),
+  );
+  const inventory = expandToolAvailability(
+    toolContract("binary_session").outputSchema.parse(status).result
+      .tool_availability,
+  );
   for (const availability of inventory) {
     if (availability.available) continue;
     expect(availability.reason).not.toBe("available");
@@ -155,9 +143,21 @@ it("advertises the complete currently available inventory with a session", async
     const contract = contracts.get(tool.name);
     expect(contract, tool.name).toBeDefined();
     expect(tool.title, tool.name).toBe(contract?.title);
-    expect(tool.description, tool.name).toBe(contract?.description);
+    if (contract === undefined) continue;
+    expect(tool.description, tool.name).toBe(
+      advertiseTool(
+        {
+          description: describeToolPrerequisite(
+            contract.description,
+            "availability" in contract ? contract.availability : undefined,
+          ),
+          inputSchema: advertisedInputJsonSchema(contract),
+        },
+        advertisedToolPresentation("off"),
+      ).description,
+    );
     expect(tool.annotations, tool.name).toEqual(contract?.annotations);
     expect(tool.inputSchema, tool.name).toBeDefined();
-    expect(tool.outputSchema, tool.name).toBeDefined();
+    expect(canonicalOutputSchema(tool.name), tool.name).toBeDefined();
   }
-}, 10_000);
+});

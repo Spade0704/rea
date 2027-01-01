@@ -1,6 +1,10 @@
 import { createServer } from "node:http";
+import { promisify } from "node:util";
 
 import { WebSocket, WebSocketServer } from "ws";
+
+export const nodeDiscoveryTargetUrl = (path: string): string =>
+  `file://${path.replace(/["\\]/gu, "_")}`;
 
 interface InspectorCommand {
   readonly id: number;
@@ -8,8 +12,15 @@ interface InspectorCommand {
   readonly params: Readonly<Record<string, unknown>>;
 }
 
+interface FakeInspectorTarget {
+  readonly url: string;
+  readonly attached?: unknown;
+  readonly omitDebuggerUrl?: boolean;
+}
+
 interface FakeV8InspectorOptions {
   readonly targetUrl: string;
+  readonly attached?: unknown;
   readonly targetType?: "node" | "page";
   readonly runtimeProduct?: string;
   readonly scriptUrls?: readonly string[];
@@ -24,28 +35,52 @@ interface FakeV8InspectorOptions {
     readonly method: string;
     readonly params: unknown;
   }[];
-  readonly additionalTargetUrl?: string;
+  readonly additionalTargets?: readonly FakeInspectorTarget[];
   readonly additionalTargetCount?: number;
-  readonly closeOnMethod?: string;
+  readonly disconnectAfterDebuggerEnable?: boolean;
+  readonly hangOnMethod?: string;
 }
 
 export interface FakeV8Inspector {
   readonly endpoint: string;
   readonly targetId: string;
+  readonly targetIds: readonly string[];
   readonly commands: readonly InspectorCommand[];
   close(): Promise<void>;
 }
 
-/** Real loopback HTTP/WebSocket fake matching Node Inspector discovery. */
 export const startFakeV8Inspector = async (
   options: FakeV8InspectorOptions,
 ): Promise<FakeV8Inspector> => {
   const targetId = "00000000-0000-4000-8000-000000000001";
-  const otherTargetId = "00000000-0000-4000-8000-000000000002";
+  const primary: FakeInspectorTarget = {
+    url: options.targetUrl,
+    attached: options.attached,
+  };
+  const additionalTargets = [
+    ...(options.additionalTargets ?? []),
+    ...Array.from(
+      { length: options.additionalTargetCount ?? 0 },
+      () => primary,
+    ),
+  ];
+  const advertisedTargets = [
+    { ...primary, id: targetId },
+    ...additionalTargets.map((attributes, index) => ({
+      ...attributes,
+      id: `00000000-0000-4000-8000-${String(index + 2).padStart(12, "0")}`,
+    })),
+  ];
+  const targetPaths = new Set(
+    advertisedTargets
+      .filter(({ omitDebuggerUrl }) => !omitDebuggerUrl)
+      .map(({ id }) => `/${id}`),
+  );
   const commands: InspectorCommand[] = [];
   const sockets = new Set<WebSocket>();
   let port = 0;
   const http = createServer((request, response) => {
+    response.setHeader("connection", "close");
     response.setHeader("content-type", "application/json");
     if (request.url === "/json/version") {
       response.end(
@@ -59,34 +94,11 @@ export const startFakeV8Inspector = async (
     }
     if (request.url === "/json/list") {
       response.end(
-        JSON.stringify([
-          target(
-            targetId,
-            options.targetUrl,
-            options.targetType ?? "node",
-            port,
+        JSON.stringify(
+          advertisedTargets.map((attributes) =>
+            target(attributes, options.targetType ?? "node", port),
           ),
-          ...(options.additionalTargetUrl === undefined
-            ? []
-            : [
-                target(
-                  otherTargetId,
-                  options.additionalTargetUrl,
-                  options.targetType ?? "node",
-                  port,
-                ),
-              ]),
-          ...Array.from(
-            { length: options.additionalTargetCount ?? 0 },
-            (_, index) =>
-              target(
-                `00000000-0000-4000-8000-${String(index + 3).padStart(12, "0")}`,
-                options.targetUrl,
-                options.targetType ?? "node",
-                port,
-              ),
-          ),
-        ]),
+        ),
       );
       return;
     }
@@ -95,7 +107,7 @@ export const startFakeV8Inspector = async (
   });
   const webSockets = new WebSocketServer({ noServer: true });
   http.on("upgrade", (request, socket, head) => {
-    if (request.url !== `/${targetId}` && request.url !== `/${otherTargetId}`) {
+    if (request.url === undefined || !targetPaths.has(request.url)) {
       socket.destroy();
       return;
     }
@@ -117,15 +129,12 @@ export const startFakeV8Inspector = async (
   return {
     endpoint: `http://127.0.0.1:${String(port)}`,
     targetId,
+    targetIds: advertisedTargets.map(({ id }) => id),
     commands,
     async close() {
       for (const socket of sockets) socket.terminate();
       await new Promise<void>((resolve) => webSockets.close(() => resolve()));
-      await new Promise<void>((resolve, reject) =>
-        http.close((error) =>
-          error === undefined ? resolve() : reject(error),
-        ),
-      );
+      await promisify(http.close).call(http);
     },
   };
 };
@@ -141,12 +150,14 @@ const registerInspectorSocket = (
   socket.on("message", (raw) => {
     const command = parseCommand(raw.toString());
     commands.push(command);
-    if (options.closeOnMethod === command.method) {
-      socket.close();
-      return;
-    }
-    socket.send(JSON.stringify({ id: command.id, result: {} }));
+    if (options.hangOnMethod === command.method) return;
     respondToInspectorCommand(socket, command, options);
+    socket.send(JSON.stringify({ id: command.id, result: {} }));
+    if (
+      options.disconnectAfterDebuggerEnable &&
+      command.method === "Debugger.enable"
+    )
+      socket.close();
   });
 };
 
@@ -218,8 +229,12 @@ const sendScriptEvents = (
 };
 
 const target = (
-  id: string,
-  url: string,
+  {
+    id,
+    url,
+    attached,
+    omitDebuggerUrl,
+  }: FakeInspectorTarget & { readonly id: string },
   type: "node" | "page",
   port: number,
 ) => ({
@@ -227,8 +242,10 @@ const target = (
   type,
   title: "redacted-by-provider",
   url,
-  attached: false,
-  webSocketDebuggerUrl: `ws://localhost:${String(port)}/${id}`,
+  ...(attached === undefined ? {} : { attached }),
+  ...(omitDebuggerUrl
+    ? {}
+    : { webSocketDebuggerUrl: `ws://localhost:${String(port)}/${id}` }),
 });
 
 const parseCommand = (raw: string): InspectorCommand => {

@@ -2,14 +2,12 @@ import { PROMPT_CONTRACTS } from "../dist/contracts/promptContracts.js";
 
 export const names = PROMPT_CONTRACTS.map(({ name }) => name);
 
-/** Extract the text payload used by packaged MCP smoke assertions. */
 export const mcpText = (result) => {
   const value = result.content?.find((item) => item.type === "text")?.text;
   if (typeof value !== "string") throw new Error("MCP result omitted text");
   return value;
 };
 
-/** Verify packaged prompt discovery and rendering through the public client. */
 export const verifyPromptCatalog = async (client, options, expectedNames) => {
   const prompts = await client.listPrompts(undefined, options);
   if (
@@ -36,9 +34,7 @@ export const verifyPromptCatalog = async (client, options, expectedNames) => {
     throw new Error("packaged MCP guided prompt rendering failed");
 };
 
-/** Verify live completion through each installed stdio target state. */
-export const verifyPromptCompletion = async (client, options, targetOpen) => {
-  const expected = targetOpen ? ["fixture"] : [];
+export const verifyPromptCompletion = async (client, options, expected) => {
   const requests = [
     {
       ref: { type: "ref/prompt", name: "investigate_feature" },
@@ -57,6 +53,8 @@ export const verifyPromptCompletion = async (client, options, targetOpen) => {
       result.completion.total !== expected.length ||
       result.completion.hasMore !== false
     )
-      throw new Error("packaged MCP prompt completion lifecycle failed");
+      throw new Error(
+        `packaged MCP ${request.argument.name} completion mismatch: expected ${JSON.stringify(expected)}, received ${JSON.stringify(result.completion)}`,
+      );
   }
 };

@@ -1,14 +1,24 @@
+import { withCanonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
 import { fileURLToPath } from "node:url";
 
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { CATALOG_IDENTITY } from "../../../src/catalogIdentity.js";
+import { DEFAULT_CATALOG_IDENTITY } from "../../../src/contracts/catalog/catalogIdentity.js";
 import { TOOL_CONTRACTS } from "../../../src/contracts/toolContracts.js";
-import { evidenceResultOf } from "../../../src/contracts/toolOutputSchemaPrimitives.js";
+import {
+  evidenceResultOf,
+  expandToolAvailability,
+  toolAvailabilitySummaryInventory,
+} from "../../../src/contracts/toolOutputSchemaPrimitives.js";
 import { parseEvidence } from "../../../src/domain/evidence.js";
+import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
+
+const schemaValidation = createMcpSchemaValidation();
+afterAll(() => schemaValidation.clear());
 
 const mainPath = fileURLToPath(
   new URL("../../../dist/main.js", import.meta.url),
@@ -17,40 +27,38 @@ const fixturePath = fileURLToPath(
   new URL("../../fixtures/fakeLauncher.mjs", import.meta.url),
 );
 
-const expectAvailableToolInventory = async (client: Client) => {
-  const listed = await client.listTools();
-  const status = await client.callTool({
-    name: "binary_session",
-    arguments: {},
-  });
+const expectAvailableToolInventory = async (
+  client: Client,
+  listed: Awaited<ReturnType<Client["listTools"]>>,
+) => {
+  const binarySession = listed.tools.find(
+    ({ name }) => name === "binary_session",
+  );
+  if (binarySession === undefined)
+    throw new Error("The compiled catalog omitted binary_session");
+  const status = await client.callTool(
+    { name: "binary_session", arguments: {} },
+    { toolDefinition: withCanonicalOutputSchema(binarySession) },
+  );
   expect(status.isError).not.toBe(true);
-  const availability = z
+  const inventory = z
     .object({
       result: z.object({
-        tool_availability: z.array(
-          z.object({ name: z.string(), available: z.boolean() }),
-        ),
+        tool_availability: toolAvailabilitySummaryInventory,
       }),
     })
     .parse(status.structuredContent).result.tool_availability;
-  // This asserts the compiled entrypoint matches the source catalog. When it
-  // fails, check that `dist/` is current (`npm run build:cached`) before
-  // suspecting a registration bug -- a stale build is by far the likeliest
-  // cause of a pure count mismatch here.
+  const availability = expandToolAvailability(inventory);
   expect(
     availability.length,
     "compiled tool inventory is stale; run npm run build:cached",
-  ).toBe(CATALOG_IDENTITY.counts.mcp_tools);
+  ).toBe(DEFAULT_CATALOG_IDENTITY.counts.mcp_tools);
   expect(new Set(listed.tools.map(({ name }) => name))).toEqual(
     new Set(TOOL_CONTRACTS.map(({ name }) => name)),
   );
   return status;
 };
 
-/**
- * Parses complete newline-delimited records, dropping any partial trailing
- * line so a chunk boundary cannot turn into a JSON parse error.
- */
 const completeStderrRecords = (stderr: string): unknown[] =>
   stderr
     .split("\n")
@@ -59,16 +67,20 @@ const completeStderrRecords = (stderr: string): unknown[] =>
     .filter((line) => line.length > 0)
     .map((line): unknown => JSON.parse(line));
 
-const callCurrentDocument = async (target?: {
-  readonly path: string;
-  readonly kind?: "database";
-}) => {
+const callCurrentDocument = async (
+  target?: {
+    readonly path: string;
+    readonly kind?: "database";
+  },
+  inspectSession?: (client: Client) => Promise<void>,
+) => {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [mainPath],
     cwd: process.cwd(),
     env: {
       PATH: process.env.PATH ?? "",
+      REA_ANALYSIS_PROVIDER: "hopper",
       HOPPER_LAUNCHER_PATH: process.execPath,
       ...(target === undefined
         ? {}
@@ -86,7 +98,10 @@ const callCurrentDocument = async (target?: {
   transport.stderr?.on("data", (chunk: Buffer | string) => {
     stderr += chunk.toString();
   });
-  const client = new Client({ name: "runtime-smoke", version: "1.0.0" });
+  const client = new Client(
+    { name: "runtime-smoke", version: "1.0.0" },
+    { jsonSchemaValidator: schemaValidation },
+  );
 
   let result: Awaited<ReturnType<Client["callTool"]>>;
   try {
@@ -95,6 +110,7 @@ const callCurrentDocument = async (target?: {
       name: "current_document",
       arguments: {},
     });
+    await inspectSession?.(client);
   } finally {
     await client.close();
     await transport.close();
@@ -103,9 +119,6 @@ const callCurrentDocument = async (target?: {
 };
 
 describe("production stdio runtime", () => {
-  // The `test:acceptance` lane runs the real entrypoint on the current host;
-  // these cases state each supported host's result in the test name and body.
-
   it("reports a missing target through MCP and structured logs", async () => {
     const { result, stderr, records } = await callCurrentDocument();
     expect(result.isError).toBe(true);
@@ -128,7 +141,7 @@ describe("production stdio runtime", () => {
     );
     expect(stderr).not.toContain("HOPPER_LOADER_ARGS_JSON");
     expect(stderr).not.toContain(fixturePath);
-  }, 15_000);
+  });
 
   it.runIf(process.platform === "darwin")(
     "returns the selected document on macOS through MCP and structured logs",
@@ -144,7 +157,6 @@ describe("production stdio runtime", () => {
       expect(evidence.operation).toBe("current_document");
       expect(evidence.provider.id).toBe("hopper");
       expect(evidence.normalized_result).toBe(observation.normalized_result);
-      // Hopper's reply is the result; it is not repeated as raw_result.
       expect(evidence.raw_result).toBeNull();
       expect(records).toContainEqual(
         expect.objectContaining({
@@ -158,7 +170,6 @@ describe("production stdio runtime", () => {
       expect(stderr).not.toContain("HOPPER_LOADER_ARGS_JSON");
       expect(stderr).not.toContain(fixturePath);
     },
-    15_000,
   );
 
   it("serves the compiled catalog without an initial target or fatal record", async () => {
@@ -175,32 +186,34 @@ describe("production stdio runtime", () => {
     transport.stderr?.on("data", (chunk: Buffer | string) => {
       stderr += chunk.toString();
     });
-    const client = new Client({ name: "catalog-runtime", version: "1.0.0" });
+    const client = new Client(
+      { name: "catalog-runtime", version: "1.0.0" },
+      { jsonSchemaValidator: schemaValidation },
+    );
 
     try {
       await client.connect(transport);
-      // Keep catalog parity independent of initial target/provider startup.
-      const status = await expectAvailableToolInventory(client);
+      const listed = await client.listTools();
+      const status = await expectAvailableToolInventory(client, listed);
       expect(
         z
           .object({ result: z.object({ open: z.boolean() }) })
           .parse(status.structuredContent).result,
       ).toEqual({ open: false });
-      // Closing the empty session produces a structured lifecycle record,
-      // making the fatal-record check observable without launching a provider.
-      const closed = await client.callTool({
-        name: "close_binary",
-        arguments: {},
-      });
+      const closeBinary = listed.tools.find(
+        ({ name }) => name === "close_binary",
+      );
+      if (closeBinary === undefined)
+        throw new Error("The compiled catalog omitted close_binary");
+      const closed = await client.callTool(
+        { name: "close_binary", arguments: {} },
+        { toolDefinition: withCanonicalOutputSchema(closeBinary) },
+      );
       expect(closed.isError).not.toBe(true);
     } finally {
       await client.close();
       await transport.close();
     }
-    // The transport has closed, so the stderr pipe has ended and every record
-    // the child wrote has been delivered. Reading while the child is still
-    // running races the pipe and can observe an empty or partial buffer, which
-    // would silently miss the fatal record this test exists to catch.
     const records = completeStderrRecords(stderr);
     expect(
       records.length,
@@ -218,22 +231,63 @@ describe("production stdio runtime", () => {
         record.level >= 50,
     );
     expect(fatal).toEqual([]);
-    // Full catalog discovery and first-call SDK schema compilation take about
-    // 8–9 seconds on one local CPU; the 15-second budget repeatedly expired in
-    // parallel CI shards. Keep a finite budget for the complete workflow.
-  }, 30_000);
+  });
+});
 
+describe("production stdio saved-database admission", () => {
   it.runIf(process.platform === "darwin")(
-    "serves a database-kind initial target without a fatal record on macOS",
+    "refuses database analysis on macOS while keeping the session usable without a fatal record",
     async () => {
-      const { result, records } = await callCurrentDocument({
-        path: fileURLToPath(import.meta.url),
-        kind: "database",
+      const path = fileURLToPath(import.meta.url);
+      const { result, records } = await callCurrentDocument(
+        { path, kind: "database" },
+        async (client) => {
+          const status = await expectAvailableToolInventory(
+            client,
+            await client.listTools(),
+          );
+          expect(status.structuredContent).toMatchObject({
+            result: {
+              open: true,
+              path,
+              kind: "database",
+              format: "analysis-database",
+              analysis_provider_binding: null,
+            },
+          });
+        },
+      );
+      expect(parseMcpToolError(result)).toMatchObject({
+        error: {
+          code: "capability_unavailable",
+          category: "unsupported_provider",
+          retryable: false,
+          details: {
+            operation: "current_document",
+            selection_reason: "target_unsupported",
+            rejections: expect.arrayContaining([
+              expect.objectContaining({
+                provider_id: "hopper",
+                code: "target_kind_unsupported",
+                reason: expect.stringContaining(
+                  "cannot start REA's analysis bridge",
+                ),
+                diagnostics: {
+                  target_kind: "database",
+                  target_format: "analysis-database",
+                  architecture: null,
+                },
+              }),
+            ]),
+          },
+        },
       });
-      expect(result.isError).not.toBe(true);
-      evidenceResultOf(z.literal("fixture")).parse(result.structuredContent);
       expect(records).toContainEqual(
-        expect.objectContaining({ tool: "current_document", status: "ok" }),
+        expect.objectContaining({
+          tool: "current_document",
+          status: "error",
+          level: 40,
+        }),
       );
       expect(
         records.some(
@@ -246,6 +300,5 @@ describe("production stdio runtime", () => {
         ),
       ).toBe(false);
     },
-    15_000,
   );
 });

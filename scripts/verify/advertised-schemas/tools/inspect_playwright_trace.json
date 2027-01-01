@@ -1,0 +1,15 @@
+{
+  "schemas": {
+    "input compact": "c48ae476443c27e8",
+    "output compact": "4babf3ed292a48aa"
+  },
+  "patterns": {
+    "input": [
+      "^(?:[A-Za-z]:)?[\\x2f\\\\][^\\x00]*$",
+      "^trace_event_[0-9a-f]{64}$",
+      "^trace_member_[0-9a-f]{64}$",
+      "^trace_stream_[0-9a-f]{64}$"
+    ],
+    "output": ["^[^\\x00]*$", "^ev_[0-9a-f]{64}$"]
+  }
+}

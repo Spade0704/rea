@@ -1,0 +1,154 @@
+import { createDeferred } from "../../fixtures/deferred.js";
+import { createHash } from "node:crypto";
+import { stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { parseBinaryTarget } from "../../../src/application/BinaryTargetResolver.js";
+import { projectAnalysisError } from "../../../src/domain/analysisErrorProjection.js";
+import { OwnedFileHandle } from "../../../src/filesystem/OwnedFileHandle.js";
+import { expectProviderLaunchCleanup } from "../../support/process/expectProviderLaunchCleanup.js";
+import { createJadxProtocolFixture } from "../../fixtures/android/jadx.js";
+import { interceptFileCloses } from "../../support/interceptFileCloses.js";
+
+it.each(
+  (["caller", "deadline"] as const).flatMap((first) =>
+    [false, true].map((cleanupFails) => ({ first, cleanupFails })),
+  ),
+)(
+  "keeps first $first cause through mapping finalization (cleanupFails=$cleanupFails)",
+  async ({ first, cleanupFails }) => {
+    const { apk, provider, launches } = await createJadxProtocolFixture(
+      "normal",
+      undefined,
+      undefined,
+      { REA_JADX_OPERATION_TIMEOUT_MS: "2000" },
+    );
+    const mapping = join(dirname(apk), "mapping.txt");
+    const mappingText = "example.Original -> fixture.Target:\n";
+    await writeFile(mapping, mappingText);
+    const target = await parseBinaryTarget(apk);
+    if (!target.ok) throw target.error;
+    const identity = await stat(mapping);
+    const caller = new AbortController();
+    const deadline = new AbortController();
+    const callerReason = { caller: "mapping cancellation during final close" };
+    const deadlineReason = new Error("controlled mapping operation deadline");
+    const closing = createDeferred<void>();
+    const held = createDeferred<void>();
+    onTestFinished(() => held.resolve());
+    const owners: OwnedFileHandle[] = [];
+    let failClose = cleanupFails;
+    const cleanupCause = new Error(
+      "controlled mapping descriptor close failure",
+    );
+    const close = interceptFileCloses(async ({ owner, close }) => {
+      const observed = await owner.handle.stat();
+      if (
+        observed.dev === identity.dev &&
+        observed.ino === identity.ino &&
+        owners.length === 0
+      ) {
+        owners.push(owner);
+        closing.resolve();
+        await held.promise;
+      }
+      if (
+        observed.dev === identity.dev &&
+        observed.ino === identity.ino &&
+        failClose
+      )
+        throw cleanupCause;
+      await close();
+    });
+    const clock = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockReturnValueOnce(deadline.signal);
+    let pending: ReturnType<typeof provider.execute> | undefined;
+    try {
+      pending = provider.execute(
+        target.value,
+        {
+          operation: "inspect_android_class",
+          input: {
+            path: apk,
+            class_name: "fixture.Target",
+            mapping_path: mapping,
+          },
+        },
+        { signal: caller.signal },
+      );
+      await Promise.race([
+        closing.promise,
+        pending.then(() => {
+          throw new Error(
+            "Mapping ended before its descriptor finalization checkpoint",
+          );
+        }),
+      ]);
+      expect(owners[0]?.handle.fd).toBeGreaterThanOrEqual(0);
+      expect(launches).toHaveLength(0);
+      if (first === "caller") {
+        caller.abort(callerReason);
+        deadline.abort(deadlineReason);
+      } else {
+        deadline.abort(deadlineReason);
+        caller.abort(callerReason);
+      }
+      expect(caller.signal.aborted).toBe(true);
+      expect(deadline.signal.aborted).toBe(true);
+      held.resolve();
+      const result = await pending;
+      if (result.ok)
+        throw new Error(
+          "Mapping finalization must report the winning interruption",
+        );
+      const primary = result.error.cleanupPrimary ?? result.error;
+      expect(primary).toMatchObject({
+        _tag:
+          first === "caller"
+            ? "AnalysisCancelledError"
+            : "AnalysisTimeoutError",
+      });
+      expect(primary.cause).toBe(
+        first === "caller" ? callerReason : deadlineReason,
+      );
+      expect(primary.partialObservation).toMatchObject({
+        kind: "file-snapshot-hash",
+        path: mapping,
+        bytes: Buffer.byteLength(mappingText),
+        sha256: createHash("sha256").update(mappingText).digest("hex"),
+      });
+      const expectedCode =
+        first === "caller" ? "cancelled" : "provider_timeout";
+      if (cleanupFails) {
+        expect(result.error.cleanupIncomplete).toBe(true);
+        expect(projectAnalysisError(result.error)).toMatchObject({
+          code: "cleanup_incomplete",
+          details: { execution_failure: expectedCode },
+        });
+        expect(owners[0]?.handle.fd).toBeGreaterThanOrEqual(0);
+        failClose = false;
+        await provider.close();
+      }
+      expect(result.error.cleanupIncomplete).toBe(false);
+      expect(projectAnalysisError(result.error).code).toBe(expectedCode);
+      expect(clock).toHaveBeenCalledWith(2000);
+      expect(owners).toHaveLength(1);
+      expect(owners[0]?.handle.fd).toBe(-1);
+      expect(launches).toHaveLength(0);
+    } finally {
+      failClose = false;
+      held.resolve();
+      caller.abort("test cleanup");
+      deadline.abort("test cleanup");
+      try {
+        await pending;
+        await provider.close();
+        await expectProviderLaunchCleanup(launches);
+      } finally {
+        close.mockRestore();
+        clock.mockRestore();
+      }
+    }
+  },
+);

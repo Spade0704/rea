@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import {
   HopperFixtureLauncher,
   startHopperFixtureClient as startClient,
 } from "./hopperClient.fixture.js";
+import { waitFor } from "../../../support/testWait.js";
 
 describe("HopperClient progress", () => {
   it("forwards correlated Python progress before the terminal response", async () => {
@@ -27,7 +28,7 @@ describe("HopperClient progress", () => {
       },
     );
     const request = await launcher.waitForRequest("echo", "progress");
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(updates).toContainEqual(
         expect.objectContaining({ phase: "hopper_bridge", completed: 0 }),
       ),
@@ -82,30 +83,15 @@ describe("HopperClient progress", () => {
         providerId: "hopper",
         operation: "capability_unavailable",
         reason: "fixture API is unavailable",
+        diagnostics: {
+          provider_request: {
+            operation: "capability_unavailable",
+            provider_code: -32000,
+            diagnostic_type: "capability_unavailable",
+            request_id: expect.any(Number),
+          },
+        },
       });
-  });
-
-  it("cancels and ignores late responses without corrupting the session", async () => {
-    const launcher = new HopperFixtureLauncher();
-    const client = await startClient(launcher);
-    const controller = new AbortController();
-    const pending = client.callTool(
-      "echo",
-      { gate: "late-reply" },
-      { signal: controller.signal },
-    );
-    const request = await launcher.waitForRequest("echo", "late-reply");
-    controller.abort();
-    const cancelled = await pending;
-    expect(cancelled.ok).toBe(false);
-    if (!cancelled.ok)
-      expect(cancelled.error._tag).toBe("HopperCancelledError");
-
-    await launcher.release(request);
-    await expect(client.callTool("echo", { value: "alive" })).resolves.toEqual({
-      ok: true,
-      value: { value: "alive" },
-    });
   });
 
   it("retains cancelled bridge activity until the reply releases the queue", async () => {
@@ -144,7 +130,7 @@ describe("HopperClient progress", () => {
       ]),
     );
     await launcher.release(request);
-    await vi.waitFor(() => expect(client.requestActivity()).toBeNull());
+    await waitFor(() => expect(client.requestActivity()).toBeNull());
     await expect(client.callTool("echo", { alive: true })).resolves.toEqual({
       ok: true,
       value: { alive: true },

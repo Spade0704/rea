@@ -11,6 +11,7 @@ import {
 } from "../../../../src/domain/analysisErrorCore.js";
 import type { AnalysisError } from "../../../../src/domain/analysisErrorBase.js";
 import { EvidenceIntegrityError } from "../../../../src/domain/evidenceErrors.js";
+import { nativeCallPartialObservationSchema } from "../../../../src/domain/native/nativeCallPartialObservation.js";
 import { nativeCallObservationResultSchema } from "../../../../src/domain/native/nativeCallObservation.js";
 import { err, ok, type Result } from "../../../../src/domain/result.js";
 import type {
@@ -30,6 +31,11 @@ const LOCATION = {
   module: "Fixture",
   module_path: "/tmp/Fixture",
   symbol: "-[Greeter greet:times:]",
+  source_location: {
+    file_path: "/not-acquired/é space/fixture.pas",
+    line: 23,
+    column: null,
+  },
 };
 
 const run = (
@@ -79,14 +85,14 @@ const run = (
         { name: "x0", value: "0x6000" },
         { name: "x1", value: "0x7000" },
       ],
-      backtrace: [],
+      backtrace: [{ ...LOCATION, source_location: null }],
     },
   ],
   other_stops: [],
+  unattributed_breakpoint_stops: 0,
   ...overrides,
 });
 
-/** Records the request and returns a canned run or failure. */
 class FixtureTracer implements NativeCallTracer {
   readonly requests: Parameters<NativeCallTracer["trace"]>[0][] = [];
 
@@ -114,6 +120,23 @@ class FixtureTracer implements NativeCallTracer {
   }
 }
 
+const traceOf = (
+  overrides: Partial<NativeCallTrace["run"]>,
+  streams: Partial<Pick<NativeCallTrace, "stdout" | "stderr">> = {},
+): Result<NativeCallTrace, AnalysisError> =>
+  ok({
+    debugger: {
+      path: "/usr/bin/lldb",
+      sha256: "a".repeat(64),
+      version: null,
+    },
+    run: run(overrides),
+    stdout: { text: "", bytes: 0, truncated: false, complete: true },
+    stderr: { text: "", bytes: 0, truncated: false, complete: true },
+    terminated: true,
+    ...streams,
+  });
+
 const BREAKPOINTS = [
   { kind: "objc-method", class_name: "Greeter", selector: "greet:times:" },
   { kind: "function", name: "rea_add" },
@@ -139,10 +162,15 @@ const observe = async (
     .createClient(target ?? (await fixtureTarget()))
     .execute(
       "observe_native_calls",
-      // The provider parses JSON-like parameters itself.
       JSON.parse(JSON.stringify(parameters)),
       signal === undefined ? undefined : { signal },
     );
+
+const project = async (...args: Parameters<typeof observe>) => {
+  const observed = await observe(...args);
+  if (!observed.ok) throw observed.error;
+  return nativeCallObservationResultSchema.parse(observed.value.result);
+};
 
 describe("observe_native_calls projection: projects completed observations", () => {
   it("launches the active Mach-O through the tracer and projects its run", async () => {
@@ -202,7 +230,12 @@ describe("observe_native_calls projection: projects completed observations", () 
     expect(result.events[0]).toMatchObject({
       receiver_class: "Greeter",
       selector: "greet:times:",
+      source_location: LOCATION.source_location,
+      backtrace: [{ ...LOCATION, source_location: null }],
     });
+    expect(result.breakpoints[0]?.locations[0]?.source_location).toEqual(
+      LOCATION.source_location,
+    );
     expect(result.coverage).toEqual({
       status: "complete",
       event_limit_reached: false,
@@ -215,34 +248,74 @@ describe("observe_native_calls projection: projects completed observations", () 
   });
 });
 
-describe("observe_native_calls projection: reports partial observation coverage", () => {
-  it("retains normal exit and location counts when breakpoint metadata is bounded", async () => {
-    const observed = await observe(
+describe("observe_native_calls projection: keeps locations within the metadata budget", () => {
+  it("projects every breakpoint location when the aggregate metadata budget allows it", async () => {
+    const locations = Array.from({ length: 65 }, (_, index) => ({
+      ...LOCATION,
+      load_address: `0x${(0x100000928 + index * 4).toString(16)}`,
+      file_address: `0x${(0x100000928 + index * 4).toString(16)}`,
+    }));
+    const result = await project(
       new FixtureTracer(
-        ok({
-          debugger: {
-            path: "/usr/bin/lldb",
-            sha256: "a".repeat(64),
-            version: null,
-          },
-          run: run({
-            breakpoint_locations_truncated: true,
-            breakpoints: [
-              { index: 0, location_count: 64, locations: [LOCATION] },
-              { index: 1, location_count: 64, locations: [] },
-            ],
-          }),
-          stdout: { text: "", bytes: 0, truncated: false, complete: true },
-          stderr: { text: "", bytes: 0, truncated: false, complete: true },
-          terminated: true,
+        traceOf({
+          breakpoints: [
+            { index: 0, location_count: locations.length, locations },
+            { index: 1, location_count: 1, locations: [LOCATION] },
+          ],
         }),
       ),
       { breakpoints: BREAKPOINTS },
     );
-    if (!observed.ok) throw observed.error;
-    const result = nativeCallObservationResultSchema.parse(
-      observed.value.result,
+    expect(result.breakpoints[0]?.location_count).toBe(65);
+    expect(result.breakpoints[0]?.locations).toHaveLength(65);
+    expect(result.coverage).toEqual({
+      status: "complete",
+      event_limit_reached: false,
+      resource_limit_reached: false,
+      unresolved_breakpoints: [],
+    });
+  });
+
+  it("uses a generic warning when locations are missing without a budget signal", async () => {
+    const result = await project(
+      new FixtureTracer(
+        traceOf({
+          breakpoints: [
+            { index: 0, location_count: 2, locations: [LOCATION] },
+            { index: 1, location_count: 1, locations: [LOCATION] },
+          ],
+        }),
+      ),
+      { breakpoints: BREAKPOINTS },
     );
+    expect(result.limitations).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(
+          /breakpoint location list is incomplete.*location_count.*full matching count/iu,
+        ),
+      ]),
+    );
+  });
+});
+
+describe("observe_native_calls projection: bounded breakpoint metadata", () => {
+  it("retains normal exit and location counts when breakpoint metadata is bounded", async () => {
+    const result = await project(
+      new FixtureTracer(
+        traceOf({
+          breakpoint_locations_truncated: true,
+          breakpoints: [
+            { index: 0, location_count: 64, locations: [LOCATION] },
+            { index: 1, location_count: 64, locations: [] },
+          ],
+        }),
+      ),
+      {
+        breakpoints: BREAKPOINTS,
+        capture_limits: { breakpoint_location_bytes: 1024 },
+      },
+    );
+    expect(result.capture_limits?.breakpoint_location_bytes).toBe(1024);
     expect(result.process).toMatchObject({
       outcome: "exited",
       exit_status: 0,
@@ -257,21 +330,27 @@ describe("observe_native_calls projection: reports partial observation coverage"
       resource_limit_reached: false,
       unresolved_breakpoints: [],
     });
-    expect(result.limitations).toContain(
-      "Resolved breakpoint locations exceeded the aggregate 8 MiB metadata budget; omitted locations are counted in location_count. This metadata limit does not change the process outcome.",
+    expect(result.limitations).toContainEqual(
+      expect.stringContaining(
+        "capture_limits.breakpoint_location_bytes (1024 bytes)",
+      ),
+    );
+    expect(result.limitations).not.toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(
+          /breakpoint location list is incomplete.*location_count.*full matching count/iu,
+        ),
+      ]),
     );
     expect(result.limitations.join(" ")).not.toContain("process was killed");
   });
+});
 
+describe("observe_native_calls projection: reports partial observation coverage", () => {
   it("marks event limits, unresolved breakpoints and unconfirmed exits", async () => {
     const tracer = new FixtureTracer(
-      ok({
-        debugger: {
-          path: "/usr/bin/lldb",
-          sha256: "a".repeat(64),
-          version: null,
-        },
-        run: run({
+      traceOf(
+        {
           outcome: "event-limit",
           exit_status: null,
           killed: true,
@@ -280,25 +359,22 @@ describe("observe_native_calls projection: reports partial observation coverage"
             { index: 0, location_count: 1, locations: [LOCATION] },
             { index: 1, location_count: 0, locations: [] },
           ],
-        }),
-        stdout: { text: "", bytes: 0, truncated: false, complete: false },
-        stderr: {
-          text: "x".repeat(16),
-          bytes: 2_000_000,
-          truncated: true,
-          complete: true,
         },
-        terminated: true,
-      }),
+        {
+          stdout: { text: "", bytes: 0, truncated: false, complete: false },
+          stderr: {
+            text: "x".repeat(16),
+            bytes: 2_000_000,
+            truncated: true,
+            complete: true,
+          },
+        },
+      ),
     );
-    const observed = await observe(tracer, {
+    const result = await project(tracer, {
       breakpoints: BREAKPOINTS,
       max_events: 1,
     });
-    if (!observed.ok) throw observed.error;
-    const result = nativeCallObservationResultSchema.parse(
-      observed.value.result,
-    );
     expect(result.coverage).toEqual({
       status: "partial",
       event_limit_reached: true,
@@ -306,15 +382,26 @@ describe("observe_native_calls projection: reports partial observation coverage"
       unresolved_breakpoints: [1],
     });
     expect(result.process.terminated).toBe(false);
-    expect(result.limitations).toContain(
-      "Target output draining did not complete; reported byte counts are observed lower bounds, not stream totals.",
+    expect(result.limitations.join(" ")).not.toContain("was killed");
+    expect(result.limitations).toContainEqual(
+      expect.stringMatching(
+        /output draining did not complete.*byte counts.*lower bounds.*not stream totals/iu,
+      ),
     );
     expect(result.limitations).toEqual(
       expect.arrayContaining([
-        "Observation stopped at max_events (1); later calls were not recorded and the process was killed.",
-        "Breakpoints 1 matched no code in any image loaded while observing; their calls could not be observed.",
-        "Target output beyond 1 MiB per stream is counted but not kept.",
-        "REA could not confirm that process 4242 exited; check for it before relying on host state.",
+        expect.stringMatching(
+          /max_events \(1\).*later calls.*not recorded.*termination.*could not be confirmed/iu,
+        ),
+        expect.stringMatching(
+          /Breakpoints 1.*matched no code.*calls could not be observed/iu,
+        ),
+        expect.stringMatching(
+          /capture_limits\.output_bytes.*1048576.*per stream.*counted but not kept.*earlier omitted output cannot be recovered/iu,
+        ),
+        expect.stringMatching(
+          /could not confirm.*process 4242 exited.*check for it/iu,
+        ),
       ]),
     );
   });
@@ -322,64 +409,55 @@ describe("observe_native_calls projection: reports partial observation coverage"
   it("marks duration and aggregate resource limits as partial coverage", async () => {
     for (const outcome of ["duration-elapsed", "resource-limit"] as const) {
       const tracer = new FixtureTracer(
-        ok({
-          debugger: {
-            path: "/usr/bin/lldb",
-            sha256: "a".repeat(64),
-            version: null,
-          },
-          run: run({
-            outcome,
-            resource_limit_reached: outcome === "resource-limit",
-          }),
-          stdout: { text: "", bytes: 0, truncated: false, complete: true },
-          stderr: { text: "", bytes: 0, truncated: false, complete: true },
-          terminated: true,
+        traceOf({
+          outcome,
+          resource_limit_reached: outcome === "resource-limit",
         }),
       );
-      const observed = await observe(tracer, { breakpoints: BREAKPOINTS });
-      if (!observed.ok) throw observed.error;
-      const result = nativeCallObservationResultSchema.parse(
-        observed.value.result,
-      );
+      const result = await project(tracer, { breakpoints: BREAKPOINTS });
       expect(result.coverage).toMatchObject({
         status: "partial",
         resource_limit_reached: outcome === "resource-limit",
       });
     }
   });
+
+  it("does not report complete coverage when a breakpoint trap was not attributed", async () => {
+    const stop = "EXC_BREAKPOINT (code=1, subcode=0x100000928)";
+    const tracer = new FixtureTracer(
+      traceOf({ other_stops: [stop], unattributed_breakpoint_stops: 1 }),
+    );
+    const result = await project(tracer, { breakpoints: BREAKPOINTS });
+    expect(result.process.other_stops).toEqual([stop]);
+    expect(result.coverage).toEqual({
+      status: "partial",
+      event_limit_reached: false,
+      resource_limit_reached: false,
+      unattributed_breakpoint_stops: 1,
+      unresolved_breakpoints: [],
+    });
+    expect(result.limitations).toContain(
+      "1 stop(s) in process.other_stops were breakpoint traps or stops on a requested breakpoint location that REA could not attribute to a recorded hit, so calls may be missing from events.",
+    );
+  });
 });
 
 describe("observe_native_calls projection: preserves unknown launch identity", () => {
   it("preserves unknown launch identity without claiming digest binding", async () => {
     const tracer = new FixtureTracer(
-      ok({
-        debugger: {
-          path: "/usr/bin/lldb",
-          sha256: "a".repeat(64),
-          version: null,
+      traceOf({
+        target_identity: {
+          loaded_image_sha256: null,
+          selected_file_sha256: null,
+          file_device: null,
+          file_inode: null,
+          module_path: null,
+          module_uuid: null,
+          stable: false,
         },
-        run: run({
-          target_identity: {
-            loaded_image_sha256: null,
-            selected_file_sha256: null,
-            file_device: null,
-            file_inode: null,
-            module_path: null,
-            module_uuid: null,
-            stable: false,
-          },
-        }),
-        stdout: { text: "", bytes: 0, truncated: false, complete: true },
-        stderr: { text: "", bytes: 0, truncated: false, complete: true },
-        terminated: true,
       }),
     );
-    const observed = await observe(tracer, { breakpoints: BREAKPOINTS });
-    if (!observed.ok) throw observed.error;
-    const result = nativeCallObservationResultSchema.parse(
-      observed.value.result,
-    );
+    const result = await project(tracer, { breakpoints: BREAKPOINTS });
     expect(result.target.launch_identity).toEqual({
       file_device: null,
       file_inode: null,
@@ -389,8 +467,10 @@ describe("observe_native_calls projection: preserves unknown launch identity", (
       module_uuid: null,
       stable: false,
     });
-    expect(result.limitations).toContain(
-      "LLDB did not provide enough module identity evidence to confirm pathname and module continuity around launch.",
+    expect(result.limitations).toContainEqual(
+      expect.stringMatching(
+        /not provide enough module identity evidence.*pathname and module continuity.*launch/iu,
+      ),
     );
   });
 });
@@ -432,6 +512,7 @@ describe("observe_native_calls failures", () => {
         sha256: target.sha256,
         kind: "database",
         format: "analysis-database",
+        databaseEngine: null,
       })
       .execute("observe_native_calls", { breakpoints: [] });
     expect(!database.ok && database.error).toBeInstanceOf(
@@ -461,5 +542,40 @@ describe("observe_native_calls failures", () => {
     expect(!cancelled.ok && cancelled.error).toBeInstanceOf(
       AnalysisCancelledError,
     );
+  });
+});
+
+it("retains completed call facts when cancellation arrives with the tracer result", async () => {
+  const controller = new AbortController();
+  const reason = { caller: "completed-trace-consumption" };
+  const recorded = new FixtureTracer();
+  const result = await observe(
+    {
+      trace: async (request) => {
+        const result = await recorded.trace(request);
+        controller.abort(reason);
+        return result;
+      },
+      close: () => recorded.close(),
+    },
+    { breakpoints: BREAKPOINTS },
+    undefined,
+    controller.signal,
+  );
+  if (result.ok) throw new Error("Expected completion cancellation");
+  expect(result.error).toMatchObject({
+    _tag: "AnalysisCancelledError",
+    cause: reason,
+  });
+  expect(result.error.cause).toBe(reason);
+  const partial = nativeCallPartialObservationSchema.parse(
+    result.error.partialObservation,
+  );
+  expect(partial.events).toHaveLength(1);
+  expect(partial.process.stdout?.text).toBe("hello\n");
+  expect(partial.process.terminated).toBe(true);
+  expect(partial.coverage).toMatchObject({
+    status: "partial",
+    reason: "cancelled",
   });
 });

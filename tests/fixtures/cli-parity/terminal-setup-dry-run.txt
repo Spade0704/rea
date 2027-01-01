@@ -1,0 +1,12 @@
+$ rea setup --dry-run  # stdout is a terminal
+exit: 0
+--- stdout
+<end>
+--- stderr
+┌  REA setup plan
+│
+│  No AI agent was selected, so nothing was changed. Setup did not find an AI agent it can connect on this computer. Run `rea setup` in a terminal to choose one, or name it, for example `rea setup --client claude_code`.
+│
+└  Dry run complete. No changes were made.
+
+<end>

@@ -1,60 +1,92 @@
-import { AsarArtifactReader } from "../AsarArtifactReader.js";
-import type { ArtifactReader } from "../ArtifactReader.js";
-import { DirectoryArtifactReader } from "../DirectoryArtifactReader.js";
-import { MachOSliceArtifactReader } from "../MachOSliceArtifactReader.js";
-import { NativeDmgArtifactReader } from "../NativeDmgArtifactReader.js";
-import { ZipArtifactReader } from "../ZipArtifactReader.js";
-import type { ArtifactOccurrence } from "../../domain/artifactGraph.js";
-import { ZIP_NON_ENTRY_TAIL_LIMITATION } from "../../domain/zipPackageFormat.js";
-import type { StableRegularFileDescriptor } from "../../filesystem/RegularFile.js";
-
+import { HOST_PLATFORM } from "../../platform/HostPlatform.js";
+import type { ArtifactReaderAdmission } from "../ArtifactReaderAdmission.js";
+import type { ArtifactReaderLimits } from "../../domain/artifactReaderLimits.js";
+import type { AsarHeaderAdmission } from "../../config/asarHeaderAdmission.js";
+import type { ArtifactIntegrityPolicyName } from "../../domain/artifactIntegrityPolicy.js";
+import type {
+  ArtifactReader,
+  ArtifactReaderTraversal,
+} from "../../resources/index.js";
+import { artifactFormatDescriptor } from "../artifactFormats.js";
+import { createArtifactReader } from "../createArtifactReader.js";
+import type {
+  ArtifactInventoryCoverage,
+  ArtifactOccurrence,
+} from "../../domain/artifactGraph.js";
+import {
+  isZipPackageFormat,
+  ZIP_NON_ENTRY_LIMITATION,
+} from "../../domain/zipPackageFormat.js";
 export const createReader = (
   path: string,
   format: ArtifactOccurrence["artifact_format"],
   environment: Readonly<NodeJS.ProcessEnv>,
-  rootSource?: StableRegularFileDescriptor,
+  readerAdmission?: ArtifactReaderAdmission,
+  asarHeaderAdmission?: AsarHeaderAdmission,
+  selectedPath?: string,
+  readerLimits?: ArtifactReaderLimits,
+  integrity?: ArtifactIntegrityPolicyName,
 ): ArtifactReader | undefined => {
-  switch (format) {
-    case "directory":
-      return new DirectoryArtifactReader(path);
-    case "zip":
-    case "ipa":
-    case "apk":
-    case "msix":
-    case "appx":
-      return new ZipArtifactReader(path, format, undefined, rootSource);
-    case "asar":
-      return new AsarArtifactReader(path);
-    case "mach-o-universal":
-      return process.platform === "darwin"
-        ? new MachOSliceArtifactReader(path, environment, undefined, rootSource)
-        : undefined;
-    case "dmg":
-      if (process.platform !== "darwin") return undefined;
-      return new NativeDmgArtifactReader(path, environment);
-    default:
-      return undefined;
-  }
+  if (
+    artifactFormatDescriptor(format)?.requiresDarwin === true &&
+    HOST_PLATFORM.platform !== "darwin"
+  )
+    return undefined;
+  return createArtifactReader(path, format, {
+    environment,
+    unreadableDirectories: "omit",
+    admission: readerAdmission,
+    asarHeaderAdmission,
+    selectedPath,
+    readerLimits,
+    integrity,
+  });
 };
 
-export const inventoryLimitations = (
+const rootInventoryLimitation =
+  "Inventory covers root bytes only; child container entries were not examined.";
+
+export const inventoryCoverage = (
   format: ArtifactOccurrence["artifact_format"],
   reader: ArtifactReader | undefined,
-): string[] => {
-  if (reader !== undefined)
-    return reader.format === "zip" ||
-      reader.format === "ipa" ||
-      reader.format === "apk" ||
-      reader.format === "msix" ||
-      reader.format === "appx"
-      ? [ZIP_NON_ENTRY_TAIL_LIMITATION]
-      : [];
-  // dmg and pkg reach here only after classifyRootFormat matched their bytes.
-  if (format === "dmg" || format === "pkg")
-    return [
-      `${format.toUpperCase()} root hash is observed; child inventory requires a native macOS adapter.`,
-    ];
-  if (format === "mach-o-universal" && process.platform !== "darwin")
-    return ["Universal Mach-O slices require the native macOS lipo adapter."];
-  return ["Artifact has no child container entries."];
+  traversal: ArtifactReaderTraversal,
+): {
+  readonly coverage: ArtifactInventoryCoverage;
+  readonly limitations: string[];
+} => {
+  const descriptor = artifactFormatDescriptor(reader?.format ?? format);
+  if (reader !== undefined) {
+    const scope = descriptor?.readerScope ?? "container-entries";
+    return {
+      coverage: { scope, status: traversal.status },
+      limitations: [
+        ...(scope === "root" ? [rootInventoryLimitation] : []),
+        ...(isZipPackageFormat(reader.format)
+          ? [ZIP_NON_ENTRY_LIMITATION]
+          : []),
+        ...(descriptor?.readerLimitation === undefined
+          ? []
+          : [descriptor.readerLimitation]),
+        ...traversal.limitations,
+      ],
+    };
+  }
+  const absent = descriptor?.absentInventory ?? "root";
+  const limitation =
+    absent === "platform"
+      ? `${format.toUpperCase()} root hash is observed; child inventory requires a native macOS adapter.`
+      : absent === "universal"
+        ? "Universal Mach-O slices require the native macOS lipo adapter."
+        : absent === "unavailable"
+          ? `${format} child inventory reader is unavailable.`
+          : undefined;
+  if (limitation !== undefined)
+    return {
+      coverage: { scope: "container-entries", status: "unknown" },
+      limitations: [limitation],
+    };
+  return {
+    coverage: { scope: "root", status: "complete" },
+    limitations: [rootInventoryLimitation],
+  };
 };

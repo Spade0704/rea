@@ -1,24 +1,34 @@
-import { execFile, spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { sha256File } from "../../lib/verifier-file-sha256.mjs";
 import {
   artifactCli,
   artifactMcpResult,
+  artifactMcpCall,
   withArtifactMcp,
 } from "../../lib/artifact-e2e.mjs";
+import { requireMcpToolError } from "../../lib/mcp-verifier-results.mjs";
+import {
+  assertKeyedArchiveIntegerResult,
+  verifyKeyedArchiveIntegerArchives,
+} from "./keyed-archive-integers.mjs";
+import {
+  VerifierFixture,
+  withVerifierFixture,
+} from "../../lib/verifier-fixture.mjs";
 
 if (process.platform !== "darwin")
   throw new Error(
     "Real Foundation keyed archive verification requires macOS and Xcode Swift tools",
   );
-const root = await mkdtemp(join(tmpdir(), "rea-keyed-fixture-"));
+const fixture = await VerifierFixture.open({ prefix: "rea-keyed-fixture-" });
+const root = fixture.path;
 let report;
-try {
+await withVerifierFixture(fixture, async () => {
   const archive = join(root, "model.plist");
   await promisify(execFile)("/usr/bin/xcrun", [
     "swift",
@@ -33,9 +43,7 @@ try {
     archive,
   ]);
   const graph = await artifactCli("inspect-keyed-archive", archive);
-  const digest = createHash("sha256")
-    .update(await readFile(archive))
-    .digest("hex");
+  const digest = await sha256File(archive);
   assert.equal(graph.archive_sha256, digest);
   assert.equal(graph.target_sha256, digest);
   await withArtifactMcp(archive, async (client) => {
@@ -49,11 +57,17 @@ try {
     });
     assert.deepEqual(page.objects, [graph.objects[1]]);
     assert.equal(page.next_offset, 2);
-    const invalid = await client.callTool({
+    const invalid = await artifactMcpCall(client, {
       name: "inspect_keyed_archive",
       arguments: { path: "../other.plist" },
     });
-    assert.equal(invalid.isError, true);
+    assert.partialDeepStrictEqual(requireMcpToolError(invalid), {
+      code: "invalid_request",
+      details: {
+        operation: "inspect_keyed_archive",
+        issues: [{ path: ["path"], reason: "invalid_value" }],
+      },
+    });
   });
   const xml = join(root, "model.xml.plist");
   await promisify(execFile)("/usr/bin/plutil", [
@@ -170,26 +184,37 @@ try {
       );
     });
   }
-  const numericTests = spawnSync(
-    "npm",
-    [
-      "run",
-      "test:focused",
-      "--",
-      "tests/boundary/filesystem/keyedArchiveNativeIntegers.test.ts",
-    ],
-    {
-      cwd: fileURLToPath(new URL("../../../", import.meta.url)),
-      stdio: "inherit",
-      timeout: 240_000,
-    },
-  );
-  if (numericTests.error) throw numericTests.error;
-  assert.equal(
-    numericTests.status,
-    0,
-    "Native Foundation integer cases failed",
-  );
+  const integers = join(root, "integers");
+  await mkdir(integers);
+  await promisify(execFile)("/usr/bin/xcrun", [
+    "swift",
+    "-module-cache-path",
+    join(root, "modules"),
+    fileURLToPath(
+      new URL(
+        "../../../tests/conformance/native/keyed-archive-integers.swift",
+        import.meta.url,
+      ),
+    ),
+    integers,
+  ]);
+  for (const fixture of await verifyKeyedArchiveIntegerArchives(integers)) {
+    const cliResult = assertKeyedArchiveIntegerResult(
+      await artifactCli("inspect-keyed-archive", fixture.archivePath),
+      fixture.format,
+      fixture.digest,
+      fixture.archive,
+    );
+    await withArtifactMcp(fixture.archivePath, async (client) => {
+      const mcpResult = assertKeyedArchiveIntegerResult(
+        await artifactMcpResult(client, "inspect_keyed_archive"),
+        fixture.format,
+        fixture.digest,
+        fixture.archive,
+      );
+      assert.deepEqual(mcpResult, cliResult);
+    });
+  }
   report = {
     ok: true,
     mocked: false,
@@ -197,6 +222,9 @@ try {
     stdio_mcp: true,
     xml_golden: true,
     uid_named_root: true,
+    numeric_formats: ["xml", "binary"],
+    numeric_cli: true,
+    numeric_stdio_mcp: true,
     format: graph.archive_format,
     objects: graph.total_objects,
     references: graph.total_references,
@@ -204,7 +232,5 @@ try {
     cyclic_identity: true,
     target_classes_instantiated_by_reader: false,
   };
-} finally {
-  await rm(root, { recursive: true, force: true });
-}
+});
 process.stdout.write(`${JSON.stringify(report)}\n`);

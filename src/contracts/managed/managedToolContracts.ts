@@ -1,78 +1,142 @@
+import { evidenceResultOf } from "../toolOutputSchemaPrimitives.js";
 import { z } from "zod";
-import { isAbsolute } from "node:path";
 
 import type { ToolContract } from "../toolContractTypes.js";
-import { managedOutputSchemas } from "../toolOutputSchemaGroups.js";
-import { toolContractMetadata } from "../toolEffects.js";
-import { requireOutputSchema } from "../toolOutputSchemaPrimitives.js";
-import { localPathStringSchema } from "../../domain/localPath.js";
+import {
+  managedArtifactSummaryViewResultSchema,
+  managedMemberSummaryViewResultSchema,
+} from "../../domain/analysisView/summarySchemas/managedSummarySchemas.js";
+import {
+  managedArtifactInspectionSchema,
+  managedMemberInspectionSchema,
+  managedNativeBoundaryInspectionSchema,
+} from "../../domain/managed/managedArtifact.js";
+import { toolContractMetadata, evidenceEffects } from "../toolEffects.js";
+import { absoluteLocalPathStringSchema } from "../../domain/localPath.js";
+import { distinctItems } from "../../domain/schemaConstraints.js";
+import {
+  analysisDetailSchema,
+  analysisDetailOutputSchemaOf,
+} from "../analysisDetail.js";
+import { managedInspectionBudgetShape } from "../../domain/managed/managedInspectionLimits.js";
 
-/** Exact caller boundary for execution-free PE/CLI triage and identity. */
 export const managedTargetInputSchema = z.strictObject({
-  path: localPathStringSchema
-    .refine(isAbsolute, {
-      message:
-        "path must be an absolute local filesystem path (for example /tmp/Example.dll or C:\\Example.dll)",
-    })
+  ...managedInspectionBudgetShape,
+  path: absoluteLocalPathStringSchema
     .describe(
-      "Explicit absolute managed PE/CLI path; omit to reuse the previously selected managed target",
+      "Explicit absolute managed PE/CLI path; omit to read the open target when it is a managed PE",
     )
     .optional(),
 });
 
-const outputSchema = requireOutputSchema(
-  managedOutputSchemas,
-  "inspect_managed_artifact",
-);
-const memberOutputSchema = requireOutputSchema(
-  managedOutputSchemas,
-  "inspect_managed_members",
-);
-const nativeBoundaryOutputSchema = requireOutputSchema(
-  managedOutputSchemas,
-  "inspect_managed_native_boundaries",
-);
+const managedArtifactInputSchema = managedTargetInputSchema.extend({
+  detail: analysisDetailSchema,
+});
 
-/** Read-only managed artifact contracts. */
+export const managedMembersInputSchema = managedArtifactInputSchema.extend({
+  detail: analysisDetailSchema.describe(
+    `${analysisDetailSchema.description ?? ""} For managed-members counts, set collection to namespace_counts, type_member_counts or user_string_lengths.`,
+  ),
+  type_names: distinctItems(
+    z
+      .array(
+        z
+          .string()
+          .min(1)
+          .describe(
+            "Exact declaring-type full_name: namespace-qualified for top-level types (System.Threading.Monitor); nested types report their bare name, so it selects every nested type of that name",
+          ),
+      )
+      .min(1),
+    "type_names must not repeat a name",
+  )
+    .describe(
+      "Inspect only the fields, methods, call edges, and field accesses declared by these exact type full names, and the user strings their method bodies load; omit to inspect every type. Unmatched names are reported in selection.unmatched_type_names.",
+    )
+    .optional(),
+});
+
+export const managedOutputSchemas = {
+  inspect_managed_artifact: analysisDetailOutputSchemaOf(
+    managedArtifactInspectionSchema,
+    managedArtifactSummaryViewResultSchema,
+  ),
+  inspect_managed_members: analysisDetailOutputSchemaOf(
+    managedMemberInspectionSchema,
+    managedMemberSummaryViewResultSchema,
+  ),
+  inspect_managed_native_boundaries: evidenceResultOf(
+    managedNativeBoundaryInspectionSchema,
+  ),
+} as const satisfies Readonly<Record<string, z.ZodObject>>;
+
 export const MANAGED_TOOL_CONTRACTS = [
   {
     name: "inspect_managed_artifact",
-    ...toolContractMetadata("inspect_managed_artifact"),
+    cli: true,
+    retainedSummary: { evidenceParameters: "omit-detail" },
+    ...toolContractMetadata("inspect_managed_artifact", evidenceEffects),
     description:
-      "Open and classify an explicit managed PE/CLI path, or inspect the active managed target, then inventory exact assembly/module identity, target framework evidence, references, resources, and custom attributes without loading or executing target code. Returns complete inline inventories when metadata is admitted and explicit partial or malformed coverage otherwise.",
+      "Inspect PE/CLI identity, classification and metadata from a path or an open managed PE without loading or running code. The summary covers assembly/MVID, frameworks, coverage and counts of returned rows. Page references, resources and attributes with inspect_analysis_view kind managed. A summary requires MCP retention or CLI --evidence_output. If it exceeds the CLI budget, follow delivery.next for saved Evidence or delivery.rerun for an unsaved result. Check partial, malformed and unavailable metadata. Tokens are build-local. Use inspect_managed_members for methods, signatures and CIL anchors.",
     kind: "managed-provider",
-    inputSchema: managedTargetInputSchema,
-    outputSchema,
+    inputSchema: managedArtifactInputSchema,
+    outputSchema: managedOutputSchemas.inspect_managed_artifact,
     examples: [
       {
         title: "Example inspect managed artifact request",
         input: { path: "/tmp/Example.dll" },
       },
+      {
+        title:
+          "Inspect identity and coverage without unrelated metadata inventories",
+        input: { path: "/tmp/Example.dll", detail: "summary" },
+      },
     ],
   },
   {
     name: "inspect_managed_members",
-    ...toolContractMetadata("inspect_managed_members"),
+    cli: true,
+    retainedSummary: { evidenceParameters: "omit-detail" },
+    ...toolContractMetadata("inspect_managed_members", evidenceEffects),
     description:
-      "Inspect PE/CLI metadata members, signatures, raw CIL hashes, decoded-instruction-tuple hashes, separately reported exception regions, call edges, and field-access anchors without loading or executing target code. Metadata tokens are reported as build-local coordinates bound to the artifact SHA-256 and MVID; the tuple hash does not resolve them or fully commit control flow.",
+      "Inspect PE/CLI types, members, signatures, CIL hashes/instruction tuples, exception regions, static calls, field accesses and loaded #US strings without executing code. type_names selects exact declaring types and narrows every collection to them: member_refs to rows their bodies use, exported_types to selected names. Tokens remain local to artifact SHA-256/MVID; tuple hashes do not resolve them or fully commit control flow. The CLI returns delivery facts without a summary when the summary does not fit. detail summary retains complete Evidence and returns its summary for inspect_analysis_view kind managed-members using parent_evidence_id. Page types/exported_types/fields/methods/member_refs/call_edges/field_accesses/user_strings or unresolved_definitions for checked rows with failed name columns. Use names or name_contains, declaring_types, namespaces (types/exported_types) and fields to narrow rows. Omit body to avoid IL anchors. Unmatched names and incomplete coverage stay explicit.",
     kind: "managed-provider",
-    inputSchema: managedTargetInputSchema,
-    outputSchema: memberOutputSchema,
+    inputSchema: managedMembersInputSchema,
+    outputSchema: managedOutputSchemas.inspect_managed_members,
     examples: [
       {
         title: "Example inspect managed members request",
         input: {},
       },
+      {
+        title: "Example inspect selected managed types request",
+        input: {
+          path: "/tmp/mscorlib.dll",
+          type_names: ["System.Threading.Monitor"],
+        },
+      },
+      {
+        title: "Summarize selected managed types and retain their members",
+        input: {
+          path: "/tmp/mscorlib.dll",
+          type_names: ["System.Threading.Monitor"],
+          detail: "summary",
+        },
+      },
     ],
   },
   {
     name: "inspect_managed_native_boundaries",
-    ...toolContractMetadata("inspect_managed_native_boundaries"),
+    cli: true,
+    ...toolContractMetadata(
+      "inspect_managed_native_boundaries",
+      evidenceEffects,
+    ),
     description:
       "Inspect PE/CLI ModuleRef, ImplMap/PInvoke declarations, CLI native-header indicators, and non-IL method implementation flags without loading or executing target code. Results are managed declarations and degraded native-boundary observations, not verified native exports or addresses.",
     kind: "managed-provider",
     inputSchema: managedTargetInputSchema,
-    outputSchema: nativeBoundaryOutputSchema,
+    outputSchema: managedOutputSchemas.inspect_managed_native_boundaries,
     examples: [
       {
         title: "Example inspect managed/native boundary request",
@@ -82,9 +146,13 @@ export const MANAGED_TOOL_CONTRACTS = [
   },
 ] as const satisfies readonly ToolContract[];
 
-/** Names of execution-free managed static operations. */
 export type ManagedToolName = (typeof MANAGED_TOOL_CONTRACTS)[number]["name"];
 
-/** Parse whether an analysis operation belongs to the managed static tools. */
+export const managedProviderInputSchemas = {
+  inspect_managed_artifact: managedTargetInputSchema,
+  inspect_managed_members: managedMembersInputSchema.omit({ detail: true }),
+  inspect_managed_native_boundaries: managedTargetInputSchema,
+} as const satisfies Record<ManagedToolName, z.ZodObject>;
+
 export const isManagedToolName = (name: string): name is ManagedToolName =>
   MANAGED_TOOL_CONTRACTS.some((contract) => contract.name === name);

@@ -1,20 +1,43 @@
-import type { BrowserContext, Page } from "playwright-core";
+import { addAbortListener } from "node:events";
+import {
+  AnalysisCleanupLease,
+  AnalysisCleanupLeaseGroup,
+} from "../resources/index.js";
+import type { BrowserContext } from "playwright-core";
 
 import type { BrowserScenario } from "../domain/browserScenario.js";
 import type { BrowserScenarioAction } from "../domain/browserScenarioValues.js";
-import { BrowserObservationError } from "../domain/browserObservationError.js";
-import type { BrowserScenarioSessionPort } from "./BrowserScenarioSessionPort.js";
+import { ownedJsonValueSchema } from "../domain/jsonValue.js";
+import { PLAYWRIGHT_BROWSER_SCENARIO_PROVIDER_IDENTITY } from "./providerIdentities.js";
+import { ProviderAdapterError } from "../domain/providerAdapterError.js";
+import { AnalysisError } from "../domain/analysisErrorBase.js";
+import { err, ok, type Result } from "../domain/result.js";
+import {
+  BrowserObservationError,
+  browserCleanupObservation,
+} from "../domain/browserObservationError.js";
+import type {
+  RetainBrowserScenarioCleanup,
+  BrowserScenarioSessionPort,
+} from "./BrowserScenarioSessionPort.js";
 import { BrowserScenarioSecrets } from "./BrowserScenarioSecrets.js";
 import {
-  failBrowserScenarioOperation,
+  failBrowserOpen,
   openPlaywrightScenarioBrowser,
+  throwIfScenarioCancelled,
+  type PlaywrightScenarioBrowserReleaseGate,
   type OpenedScenarioBrowser,
 } from "./PlaywrightScenarioBrowser.js";
 import { performPlaywrightScenarioAction } from "./PlaywrightScenarioActions.js";
 import { capturePlaywrightStepArtifacts } from "./PlaywrightScenarioArtifacts.js";
 import { PlaywrightScenarioEvents } from "./PlaywrightScenarioEvents.js";
 import { PlaywrightScenarioStorage } from "./PlaywrightScenarioStorage.js";
-import { withPlaywrightExecutionBoundary } from "./PlaywrightExecutionBoundary.js";
+import { PlaywrightScenarioServiceWorkers } from "./PlaywrightScenarioServiceWorkers.js";
+import { scenarioCommandTimeoutMs } from "./ScenarioCommandDeadline.js";
+import {
+  withPlaywrightExecutionBoundary,
+  PLAYWRIGHT_CLEANUP_CONFIRMATION_TIMEOUT_MS,
+} from "./PlaywrightExecutionBoundary.js";
 import {
   browserScenarioCaptureData,
   browserScenarioOperationFailure,
@@ -22,10 +45,10 @@ import {
 
 const OPERATION = "capture_browser_scenario" as const;
 
-const throwIfScenarioCancelled = (signal: AbortSignal | undefined): void => {
-  if (signal?.aborted === true)
-    throw new BrowserObservationError(OPERATION, "cancelled");
-};
+type OpeningCleanup = Result<
+  OpenedScenarioBrowser["cleanup"],
+  AnalysisError | undefined
+>;
 
 const throwCleanupFailures = (failures: readonly unknown[]): void => {
   if (failures.length === 1) throw failures[0];
@@ -50,37 +73,52 @@ const installCookies = async (
   );
 };
 
-const blockAttachedServiceWorkers = async (page: Page): Promise<void> => {
-  const controller = await page.evaluate(
-    "Boolean(navigator.serviceWorker?.controller)",
-  );
-  if (controller)
-    throw new BrowserObservationError(OPERATION, "target_not_allowed");
-  const blockRegistration = `(() => {
-    if (!("serviceWorker" in navigator)) return;
-    void navigator.serviceWorker.getRegistrations()
-      .then((registrations) => Promise.all(registrations.map((item) => item.unregister())));
-    Object.defineProperty(ServiceWorkerContainer.prototype, "register", {
-      configurable: false,
-      value: () => Promise.reject(new Error("service workers are blocked by scenario policy"))
-    });
-  })()`;
-  await page.addInitScript(blockRegistration);
-  await page.evaluate(blockRegistration);
-};
-
 const initializePage = async (
   context: BrowserContext,
-  page: Page,
   scenario: BrowserScenario,
   secrets: BrowserScenarioSecrets,
 ): Promise<void> => {
   context.setDefaultTimeout(0);
   context.setDefaultNavigationTimeout(0);
-  if (scenario.browser.mode === "connect")
-    await blockAttachedServiceWorkers(page);
   await installCookies(context, scenario, secrets);
 };
+
+class ScenarioNavigationStop {
+  #state: "idle" | "requested" | "page" | "confirmed" = "idle";
+
+  constructor(private storage: PlaywrightScenarioStorage | undefined) {}
+
+  get revision(): number {
+    return this.#state === "idle" ? 0 : 1;
+  }
+
+  request(): void {
+    if (this.#state === "idle") this.#state = "requested";
+  }
+
+  claimPageStop(): boolean {
+    if (this.#state === "requested") this.#state = "page";
+    return this.#state === "page";
+  }
+
+  confirm(): void {
+    this.#state = "confirmed";
+  }
+
+  async closeStorage(): Promise<{ readonly cause: unknown } | undefined> {
+    const storage = this.storage;
+    if (storage === undefined) return undefined;
+    try {
+      const result = await storage.close(this.#state === "requested");
+      this.storage = undefined;
+      if (result.loadingStopped) this.confirm();
+      return undefined;
+    } catch (cause: unknown) {
+      if (storage.loadingStopped) this.confirm();
+      return { cause };
+    }
+  }
+}
 
 export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
   readonly mode: "launch" | "connect";
@@ -89,30 +127,77 @@ export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
   readonly version: string;
   readonly initialUrl: string;
   private readonly secrets: BrowserScenarioSecrets;
+  private readonly startOrigin: string;
   private readonly eventCapture: PlaywrightScenarioEvents;
   private readonly storage: PlaywrightScenarioStorage | undefined;
+  private readonly serviceWorkers: PlaywrightScenarioServiceWorkers | undefined;
   private readonly signal: AbortSignal | undefined;
-  #storageReleased = false;
+  readonly #navigationStop: ScenarioNavigationStop;
+  readonly cleanupLease: AnalysisCleanupLease;
+  readonly #browserReleaseGate: PlaywrightScenarioBrowserReleaseGate;
+  readonly #subscription: Disposable | undefined;
 
   private constructor(
     private readonly opened: OpenedScenarioBrowser,
     options: {
       readonly mode: BrowserScenario["browser"]["mode"];
       readonly secrets: BrowserScenarioSecrets;
+      readonly startOrigin: string;
       readonly eventCapture: PlaywrightScenarioEvents;
       readonly storage: PlaywrightScenarioStorage | undefined;
+      readonly serviceWorkers: PlaywrightScenarioServiceWorkers | undefined;
       readonly signal: AbortSignal | undefined;
     },
   ) {
     this.mode = options.mode;
     this.processOwnership =
       options.mode === "launch" ? "provider-owned" : "external";
-    this.secrets = options.secrets;
+    const { secrets } = options;
+    this.secrets = secrets;
+    this.startOrigin = options.startOrigin;
     this.eventCapture = options.eventCapture;
     this.storage = options.storage;
+    this.serviceWorkers = options.serviceWorkers;
     this.signal = options.signal;
+    const navigationStop = new ScenarioNavigationStop(options.storage);
+    this.#navigationStop = navigationStop;
+    this.#browserReleaseGate = {
+      get revision() {
+        return navigationStop.revision;
+      },
+      run: () => this.#fulfillNavigationStopRequest(),
+    };
+    if (this.signal?.aborted === true) navigationStop.request();
+    else if (this.signal)
+      this.#subscription = addAbortListener(this.signal, () =>
+        navigationStop.request(),
+      );
     this.version = opened.browser.version();
     this.initialUrl = opened.page.url();
+    this.cleanupLease = new AnalysisCleanupLease(
+      async () => {
+        try {
+          await this.#closeResources();
+        } catch (cause: unknown) {
+          throw new BrowserObservationError(OPERATION, "cleanup_failed", {
+            cause,
+            cleanup: {
+              reason: this.redactError(
+                new Error(browserCleanupObservation(cause).reason),
+              ),
+              resources: this.cleanupLease.cleanupResources ?? [],
+            },
+          });
+        }
+      },
+      {
+        get cleanupResources() {
+          return opened.cleanup.cleanupResources?.map((resource) =>
+            secrets.redact(resource),
+          );
+        },
+      },
+    );
   }
 
   static async open(
@@ -120,20 +205,65 @@ export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
     environment: Readonly<Record<string, string | undefined>>,
     options: {
       readonly signal?: AbortSignal;
-      readonly retainCleanup?: (close: () => Promise<unknown>) => void;
+      readonly retainCleanup?: RetainBrowserScenarioCleanup;
     },
   ): Promise<PlaywrightScenarioSession> {
     throwIfScenarioCancelled(options.signal);
-    const secrets = BrowserScenarioSecrets.resolve(scenario, environment);
-    if (secrets === undefined)
-      throw new BrowserObservationError(OPERATION, "secret_unavailable");
-    const startedAt = Date.now();
+    const resolved = BrowserScenarioSecrets.resolve(scenario, environment);
+    if (!resolved.ok) throw resolved.error;
+    const secrets = resolved.value;
+    const projectedOptions = {
+      ...options,
+      retainCleanup: (lease: AnalysisCleanupLease) =>
+        options.retainCleanup?.(lease, (value) => secrets.redact(value)),
+    };
+    try {
+      return await this.openResolved(
+        scenario,
+        environment,
+        secrets,
+        projectedOptions,
+      );
+    } catch (cause: unknown) {
+      throw cause instanceof AnalysisError
+        ? secrets.redactFailure(cause)
+        : cause;
+    }
+  }
+
+  private static async openResolved(
+    scenario: BrowserScenario,
+    environment: Readonly<Record<string, string | undefined>>,
+    secrets: BrowserScenarioSecrets,
+    options: {
+      readonly signal?: AbortSignal;
+      readonly retainCleanup?: RetainBrowserScenarioCleanup;
+    },
+  ): Promise<PlaywrightScenarioSession> {
+    const startedAt = performance.now();
+    const openingCleanup = new Set<AnalysisCleanupLease>();
     const opening = openPlaywrightScenarioBrowser(scenario, environment, {
       signal: options.signal,
-      ...(options.retainCleanup === undefined
-        ? {}
-        : { retainCleanup: options.retainCleanup }),
+      retainCleanup: (lease) => {
+        openingCleanup.add(lease);
+        options.retainCleanup?.(lease);
+      },
     });
+    let outcome: OpeningCleanup | undefined;
+    const settle = (cleanup: OpeningCleanup): OpeningCleanup => {
+      outcome = cleanup;
+      return cleanup;
+    };
+    const completion = opening.then(
+      ({ cleanup }) => settle(ok(cleanup)),
+      (cause: unknown) => {
+        const cancelled =
+          options.signal?.aborted === true && cause === options.signal.reason;
+        const failure =
+          cause instanceof AnalysisError && !cancelled ? cause : undefined;
+        return settle(err(failure));
+      },
+    );
     let opened: OpenedScenarioBrowser;
     try {
       opened = await withPlaywrightExecutionBoundary(
@@ -142,18 +272,34 @@ export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
         options.signal,
       );
     } catch (cause: unknown) {
-      const lateCleanup = () =>
-        opening.then(
-          (lateOpened) => lateOpened.cleanup.close(undefined, options.signal),
-          () => undefined,
-        );
-      options.retainCleanup?.(() =>
-        withPlaywrightExecutionBoundary(lateCleanup, 1_000),
+      const cleanup = new AnalysisCleanupLease(
+        async () => {
+          const result = await completion;
+          if (result.ok) return result.value.release();
+          const results = await Promise.allSettled(
+            [...openingCleanup].map((lease) => lease.release()),
+          );
+          throwCleanupFailures(
+            results.flatMap((release) =>
+              release.status === "rejected" ? [release.reason as unknown] : [],
+            ),
+          );
+          if (result.error?.cleanupIncomplete === true) throw result.error;
+        },
+        {
+          get cleanupResources() {
+            return outcome?.ok
+              ? outcome.value.cleanupResources
+              : outcome?.error?.cleanupResources;
+          },
+        },
       );
-      void lateCleanup().catch((cleanupCause: unknown) => {
-        // best-effort cleanup: retainCleanup keeps the retry capability.
-        void cleanupCause;
-      });
+      options.retainCleanup?.(cleanup);
+      const releasing = withPlaywrightExecutionBoundary(
+        () => cleanup.release(),
+        1_000,
+      ).catch(() => undefined);
+      if (outcome !== undefined) await releasing;
       throw cause;
     }
     const session = await this.initializeSession(
@@ -169,6 +315,11 @@ export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
             waitUntil: "load",
             timeout: 0,
           }),
+        scenarioCommandTimeoutMs(scenario),
+        options.signal,
+      );
+      await withPlaywrightExecutionBoundary(
+        () => session.serviceWorkers?.assertBlocked() ?? Promise.resolve(),
         undefined,
         options.signal,
       );
@@ -189,7 +340,7 @@ export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
       } catch (failure: unknown) {
         cleanup = "incomplete";
         cleanupFailure = { cause: failure };
-        options.retainCleanup?.(() => session.close());
+        options.retainCleanup?.(session.cleanupLease);
       }
       throw browserScenarioOperationFailure(
         cause,
@@ -217,14 +368,37 @@ export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
     secrets: BrowserScenarioSecrets,
     options: {
       readonly signal?: AbortSignal;
-      readonly retainCleanup?: (close: () => Promise<unknown>) => void;
+      readonly retainCleanup?: RetainBrowserScenarioCleanup;
     },
   ): Promise<PlaywrightScenarioSession> {
     let events: PlaywrightScenarioEvents | undefined;
     let storage: PlaywrightScenarioStorage | undefined;
+    let pageInitialization: Promise<void> | undefined;
+    const serviceWorkers =
+      scenario.browser.mode === "connect" &&
+      scenario.environment.service_workers === "block"
+        ? new PlaywrightScenarioServiceWorkers(
+            opened.page,
+            scenario.browser.cdp_endpoint,
+            scenario.browser.target_id,
+            scenario.command_timeout_ms,
+          )
+        : undefined;
     try {
       await withPlaywrightExecutionBoundary(
-        () => initializePage(opened.context, opened.page, scenario, secrets),
+        () => serviceWorkers?.initialize() ?? Promise.resolve(),
+        undefined,
+        options.signal,
+      );
+      throwIfScenarioCancelled(options.signal);
+      const initializingPage = initializePage(
+        opened.context,
+        scenario,
+        secrets,
+      );
+      pageInitialization = initializingPage;
+      await withPlaywrightExecutionBoundary(
+        () => initializingPage,
         undefined,
         options.signal,
       );
@@ -239,60 +413,81 @@ export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
             : { retainCleanup: options.retainCleanup }),
         },
       );
-      await storage?.initialize(opened.page, opened.context);
       throwIfScenarioCancelled(options.signal);
       events = new PlaywrightScenarioEvents({
         page: opened.page,
         context: opened.context,
         ownsContext: scenario.browser.mode === "launch",
+        trackPopupDiscovery: storage !== undefined,
+        ...(storage !== undefined && scenario.browser.mode === "launch"
+          ? {
+              onPopupDiscovered: (popup) =>
+                storage?.recordDiscoveredPopup(popup),
+            }
+          : {}),
         enabled: new Set(scenario.capture.events),
         secrets,
         network: scenario.capture.network,
+        limits: scenario.capture.limits,
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       });
+      await storage?.initialize(opened.page, opened.context);
+      throwIfScenarioCancelled(options.signal);
       return new PlaywrightScenarioSession(opened, {
         mode: scenario.browser.mode,
         secrets,
+        startOrigin: new URL(scenario.start_url.url).origin,
         eventCapture: events,
         storage,
+        serviceWorkers,
         signal: options.signal,
       });
     } catch (cause: unknown) {
-      let storageReleased = false;
+      const navigationStop = new ScenarioNavigationStop(storage);
+      const cancelled = options.signal?.aborted === true;
+      if (cancelled) navigationStop.request();
       const cleanup = async () => {
-        let storageFailure: { readonly cause: unknown } | undefined;
+        await pageInitialization?.catch(() => undefined);
+        const storageFailure = opened.cleanup.browserClosed
+          ? undefined
+          : await navigationStop.closeStorage();
+        let policyFailure: { readonly cause: unknown } | undefined;
         let browserFailure: { readonly cause: unknown } | undefined;
-        if (!storageReleased) {
+        try {
+          if (!opened.cleanup.browserClosed)
+            await serviceWorkers?.close(
+              !cancelled || navigationStop.claimPageStop(),
+            );
+        } catch (failure: unknown) {
+          policyFailure = { cause: failure };
+        }
+        if (policyFailure === undefined) {
           try {
-            await storage?.close(options.signal?.aborted === true);
+            await opened.cleanup.release(
+              events === undefined
+                ? undefined
+                : () => events?.finish() ?? Promise.resolve(),
+            );
           } catch (failure: unknown) {
-            storageFailure = { cause: failure };
+            browserFailure = { cause: failure };
+          }
+        } else {
+          try {
+            await events?.finish();
+          } catch (failure: unknown) {
+            browserFailure = { cause: failure };
           }
         }
-        try {
-          await opened.cleanup.close(
-            events === undefined
-              ? undefined
-              : () => events?.finish() ?? Promise.resolve(),
-            options.signal,
-          );
-        } catch (failure: unknown) {
-          browserFailure = { cause: failure };
-        }
-        if (opened.cleanup.browserClosed) storageReleased = true;
         throwCleanupFailures([
-          ...(storageReleased || storageFailure === undefined
+          ...(policyFailure === undefined ? [] : [policyFailure.cause]),
+          ...(opened.cleanup.browserClosed || storageFailure === undefined
             ? []
             : [storageFailure.cause]),
           ...(browserFailure === undefined ? [] : [browserFailure.cause]),
         ]);
       };
-      try {
-        return await failBrowserScenarioOperation(cleanup, cause);
-      } catch (failure: unknown) {
-        if (failure !== cause) options.retainCleanup?.(cleanup);
-        throw failure;
-      }
+      const recovery = new AnalysisCleanupLease(cleanup, opened.cleanup);
+      return await failBrowserOpen(recovery, cause, options.retainCleanup);
     }
   }
 
@@ -320,21 +515,38 @@ export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
     return this.eventCapture.result();
   }
 
-  /** Preserve event coverage gaps for the aggregate capture's completeness. */
   eventLimitations(): readonly string[] {
     return this.eventCapture.limitations();
+  }
+
+  captureFinalized(): boolean {
+    return this.eventCapture.captureFinalized();
+  }
+
+  storageLimitations(): readonly string[] {
+    if (this.storage === undefined) return [];
+    if (this.mode === "launch") return this.storage.limitations();
+    return this.eventCapture.hasDiscoveredPopup()
+      ? [
+          "Declared non-cookie storage seeds were controlled for the selected page's instrumented frames; initialization before the first script is unknown for discovered popup top-level contexts in connect mode. Use launch mode when popup pre-script seeding is required.",
+        ]
+      : [];
   }
 
   async perform(
     action: BrowserScenarioAction,
     signal?: AbortSignal,
   ): Promise<void> {
+    this.serviceWorkers?.assertConnected();
     await withPlaywrightExecutionBoundary(
       () =>
         performPlaywrightScenarioAction({
           page: this.opened.page,
           action,
           secrets: this.secrets,
+          startOrigin: this.startOrigin,
+          signal,
+          onOpaqueRedirect: () => this.eventCapture.opaqueRequestRedirect(),
         }),
       "timeout_ms" in action ? action.timeout_ms : undefined,
       signal,
@@ -353,11 +565,16 @@ export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
     signal?: AbortSignal,
   ) {
     await withPlaywrightExecutionBoundary(
+      () => this.serviceWorkers?.assertBlocked() ?? Promise.resolve(),
+      undefined,
+      signal,
+    );
+    await withPlaywrightExecutionBoundary(
       () => this.storage?.settle() ?? Promise.resolve(),
       undefined,
       signal,
     );
-    return withPlaywrightExecutionBoundary(
+    const artifacts = await withPlaywrightExecutionBoundary(
       () =>
         capturePlaywrightStepArtifacts({
           context: this.opened.context,
@@ -368,33 +585,119 @@ export class PlaywrightScenarioSession implements BrowserScenarioSessionPort {
       undefined,
       signal,
     );
+    try {
+      await withPlaywrightExecutionBoundary(
+        () => this.serviceWorkers?.assertBlocked() ?? Promise.resolve(),
+        undefined,
+        signal,
+      );
+    } catch (cause: unknown) {
+      const failure =
+        cause instanceof AnalysisError
+          ? cause
+          : new ProviderAdapterError(
+              PLAYWRIGHT_BROWSER_SCENARIO_PROVIDER_IDENTITY.id,
+              OPERATION,
+              { cause },
+            );
+      failure.retainDiagnostics({
+        collected_artifacts: ownedJsonValueSchema.parse(artifacts),
+      });
+      throw failure;
+    }
+    return artifacts;
   }
 
   async close(stopLoading = this.signal?.aborted === true) {
-    let storageFailure: { readonly cause: unknown } | undefined;
+    if (stopLoading) this.#navigationStop.request();
+    try {
+      await withPlaywrightExecutionBoundary(
+        () => this.cleanupLease.release(),
+        PLAYWRIGHT_CLEANUP_CONFIRMATION_TIMEOUT_MS,
+      );
+    } catch (cause: unknown) {
+      const error =
+        cause instanceof BrowserObservationError &&
+        cause.reason === "cleanup_failed"
+          ? cause
+          : new BrowserObservationError(OPERATION, "cleanup_failed", {
+              cause,
+              cleanup: {
+                reason: this.redactError(
+                  new Error(browserCleanupObservation(cause).reason),
+                ),
+                resources: this.cleanupLease.cleanupResources ?? [],
+              },
+            });
+      new AnalysisCleanupLeaseGroup(error, [this.cleanupLease]);
+      throw error;
+    }
+    return this.mode === "launch"
+      ? ("terminated-owned-process" as const)
+      : ("disconnected-external" as const);
+  }
+
+  async #closeResources(): Promise<void> {
+    const storageFailure = await this.#navigationStop.closeStorage();
+    let policyFailure: { readonly cause: unknown } | undefined;
     let browserFailure: { readonly cause: unknown } | undefined;
-    if (!this.#storageReleased) {
+    try {
+      if (
+        !this.opened.cleanup.browserClosed &&
+        this.serviceWorkers !== undefined
+      ) {
+        const stopLoading = this.#navigationStop.claimPageStop();
+        await this.serviceWorkers.close(stopLoading);
+        if (stopLoading) this.#navigationStop.confirm();
+      }
+    } catch (failure: unknown) {
+      policyFailure = { cause: failure };
+    }
+    if (policyFailure === undefined) {
       try {
-        await this.storage?.close(stopLoading);
+        await this.#fulfillNavigationStopRequest();
       } catch (failure: unknown) {
-        storageFailure = { cause: failure };
+        policyFailure = { cause: failure };
       }
     }
-    try {
-      await this.opened.cleanup.close(() => this.eventCapture.finish());
-    } catch (failure: unknown) {
-      browserFailure = { cause: failure };
+    if (policyFailure === undefined) {
+      try {
+        await this.opened.cleanup.release(
+          () => this.eventCapture.finish(),
+          this.#browserReleaseGate,
+        );
+      } catch (failure: unknown) {
+        browserFailure = { cause: failure };
+      }
+    } else {
+      try {
+        await this.eventCapture.finish();
+      } catch (failure: unknown) {
+        browserFailure = { cause: failure };
+      }
     }
-    if (this.opened.cleanup.browserClosed) this.#storageReleased = true;
+    if (this.opened.cleanup.browserClosed)
+      this.#subscription?.[Symbol.dispose]();
     throwCleanupFailures([
-      ...(this.#storageReleased || storageFailure === undefined
+      ...(policyFailure === undefined ? [] : [policyFailure.cause]),
+      ...(this.opened.cleanup.browserClosed || storageFailure === undefined
         ? []
         : [storageFailure.cause]),
       ...(browserFailure === undefined ? [] : [browserFailure.cause]),
     ]);
-    return this.mode === "launch"
-      ? ("terminated-owned-process" as const)
-      : ("disconnected-external" as const);
+  }
+
+  async #fulfillNavigationStopRequest(): Promise<void> {
+    if (this.mode === "launch" || !this.#navigationStop.claimPageStop()) return;
+    if (this.serviceWorkers !== undefined) {
+      await this.serviceWorkers.close(true);
+    } else if (!this.opened.page.isClosed()) {
+      const frame = this.opened.page.mainFrame();
+      if (frame.isDetached())
+        throw new Error("Cannot stop navigation through a detached main frame");
+      await frame.evaluate("globalThis.stop()");
+    }
+    this.#navigationStop.confirm();
   }
 
   redactError(error: unknown): string {

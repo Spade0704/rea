@@ -1,15 +1,409 @@
-import { expect, it } from "vitest";
+import { expect, expectTypeOf, it } from "vitest";
+import { z } from "zod";
 
 import { digestProcessCommitment } from "./processScenario.js";
-import { parseProcessCapture } from "./processCaptureParsing.js";
-import { partialProcessCaptureObservationSchema } from "./processCapture.js";
-import { FINALIZED_PROCESS_CAPTURE_EXAMPLE } from "./processCaptureExample.js";
-import { finalizationConsistencyIssue } from "./processCaptureValidation.js";
 import {
+  parseProcessCapture,
+  type ProcessCapture,
+} from "./processCaptureParsing.js";
+import type { UnverifiedProcessCapture } from "./processCapture.js";
+import {
+  processCaptureSchema,
+  processFilesystemSnapshotSchema,
+  partialProcessCaptureObservationSchema,
+} from "./processCapture.js";
+import {
+  FINALIZED_PROCESS_CAPTURE_EXAMPLE,
   compareUnverifiedProcessCaptures as compareProcessCaptures,
   emptyUnverifiedProcessCapture as emptyCapture,
   processCaptureIssues,
 } from "./processCapture.fixture.js";
+import { finalizationConsistencyIssue } from "./processCaptureValidation.js";
+import type { FilesystemCoverage } from "./processCaptureCoverage.js";
+
+expectTypeOf<UnverifiedProcessCapture>().not.toExtend<ProcessCapture>();
+
+it("rejects unrecognized fields when admitting a recorded process capture", () => {
+  const parsed = processCaptureSchema.safeParse({
+    ...emptyCapture(),
+    extra_observations: [],
+  });
+  if (parsed.success)
+    throw new Error("Expected unknown observations to be rejected");
+  expect(parsed.error.issues).toEqual([
+    expect.objectContaining({
+      code: "unrecognized_keys",
+      keys: ["extra_observations"],
+      path: [],
+    }),
+  ]);
+});
+
+it.each(["reports", "\ufffd"])(
+  "requires stored target bytes instead of deriving them from symlink text %j",
+  (text) => {
+    const snapshot = {
+      files: [
+        {
+          path: "root_0:link",
+          type: "symlink",
+          mode: 0o120777,
+          size: Buffer.byteLength(text),
+          sha256: null,
+          symlink_target: text,
+        },
+      ],
+      truncated: false,
+      completeRoots: [],
+      coverage: emptyCapture().truncation_details.filesystem_before,
+    };
+    expect(processFilesystemSnapshotSchema.safeParse(snapshot).success).toBe(
+      false,
+    );
+    expect(
+      processFilesystemSnapshotSchema.safeParse({
+        ...snapshot,
+        files: snapshot.files.map((file) => ({
+          ...file,
+          symlink_target_hex: Buffer.from(text).toString("hex"),
+        })),
+      }).success,
+    ).toBe(true);
+  },
+);
+
+const rejectedPaths = (input: unknown): readonly string[] => {
+  try {
+    parseProcessCapture(input);
+  } catch (cause: unknown) {
+    if (cause instanceof z.ZodError)
+      return cause.issues.map(({ path }) => path.join("."));
+    throw cause;
+  }
+  throw new Error("Process capture was accepted");
+};
+
+const captureWithEnumerationOmission = (
+  omission: FilesystemCoverage["enumeration_omissions"][number],
+) => {
+  const capture = emptyCapture();
+  const scenario = {
+    ...capture.manifest.scenario,
+    filesystem_observation_paths: ["/fixture/selected"],
+  };
+  return {
+    ...capture,
+    manifest: {
+      ...capture.manifest,
+      scenario,
+      full_scenario_sha256: digestProcessCommitment(scenario),
+    },
+    truncated: true,
+    filesystem_checkpoints: capture.filesystem_checkpoints.map((checkpoint) =>
+      checkpoint.name === "after_settlement"
+        ? { ...checkpoint, truncated: true }
+        : checkpoint,
+    ),
+    truncation_details: {
+      ...capture.truncation_details,
+      filesystem_after: {
+        ...capture.truncation_details.filesystem_after,
+        enumeration_truncated: true,
+        enumeration_reasons: [omission.reason],
+        enumeration_omissions: [omission],
+      },
+    },
+  };
+};
+
+const captureWithSamplingInterruption = () => {
+  const capture = emptyCapture();
+  return {
+    ...capture,
+    truncated: true,
+    truncation_details: {
+      ...capture.truncation_details,
+      process: {
+        ...capture.truncation_details.process,
+        sampling_partial: true,
+        sampling_failures: 1,
+        first_sampling_failure: "Process sampling interrupted by shutdown",
+      },
+    },
+  };
+};
+
+it("requires interrupted sampling diagnostics to agree with partial and aggregate truncation", () => {
+  const interrupted = captureWithSamplingInterruption();
+  expect(parseProcessCapture(interrupted)).toEqual(interrupted);
+  expect(() =>
+    parseProcessCapture({
+      ...interrupted,
+      truncated: false,
+    }),
+  ).toThrow("truncation_details");
+  expect(
+    rejectedPaths({
+      ...interrupted,
+      truncation_details: {
+        ...interrupted.truncation_details,
+        process: {
+          ...interrupted.truncation_details.process,
+          sampling_partial: false,
+        },
+      },
+    }),
+  ).toContain("truncation_details.process");
+  expect(
+    rejectedPaths({
+      ...interrupted,
+      truncation_details: {
+        ...interrupted.truncation_details,
+        process: {
+          ...interrupted.truncation_details.process,
+          first_sampling_failure: null,
+        },
+      },
+    }),
+  ).toContain("truncation_details.process");
+});
+
+it("limits interruption impact to process comparison", () => {
+  const baseline = emptyCapture();
+  const interrupted = captureWithSamplingInterruption();
+  expect(compareProcessCaptures(interrupted, baseline)).toMatchObject({
+    status: "unknown",
+    terminal: "unchanged",
+    interaction: "unchanged",
+    exit: "unchanged",
+    filesystem: "unchanged",
+    process: "unknown",
+  });
+});
+
+it.each([
+  { path: "root_0:.", reason: "entry_unavailable", system_code: "ENOENT" },
+  { path: "root_0:.", reason: "identity_changed", system_code: null },
+] as const)("accepts a partial entry with $reason evidence", (omission) => {
+  const capture = captureWithEnumerationOmission(omission);
+  expect(parseProcessCapture(capture)).toEqual(capture);
+});
+
+it("preserves distinct byte-name omissions at one directory through finalized capture parsing", () => {
+  const capture = captureWithEnumerationOmission({
+    path: "root_0:.",
+    reason: "unrepresentable_name",
+    system_code: null,
+    raw_name_hex: "ff",
+  });
+  const coverage = capture.truncation_details.filesystem_after;
+  coverage.enumeration_omissions.push({
+    path: "root_0:.",
+    reason: "unrepresentable_name",
+    system_code: null,
+    raw_name_hex: "fe",
+  });
+  expect(parseProcessCapture(capture)).toEqual(capture);
+  coverage.enumeration_omissions.push({
+    path: "root_0:.",
+    reason: "identity_changed",
+    system_code: null,
+  });
+  coverage.enumeration_reasons.push("identity_changed");
+  expect(parseProcessCapture(capture)).toEqual(capture);
+  coverage.enumeration_omissions.push({
+    path: "root_0:.",
+    reason: "unrepresentable_name",
+    system_code: null,
+    raw_name_hex: "ff",
+  });
+  expect(() => parseProcessCapture(capture)).toThrow("enumeration_omissions");
+});
+
+it("requires raw-name evidence for an unrepresentable-name coverage reason", () => {
+  const capture = captureWithEnumerationOmission({
+    path: "root_0:.",
+    reason: "unrepresentable_name",
+    system_code: null,
+    raw_name_hex: "ff",
+  });
+  expect(parseProcessCapture(capture)).toEqual(capture);
+  capture.truncation_details.filesystem_after.enumeration_omissions = [];
+  expect(() => parseProcessCapture(capture)).toThrow("enumeration_omissions");
+});
+
+it.each([
+  { path: "root_0:.", reason: "entry_unavailable", system_code: null },
+  { path: "root_0:.", reason: "identity_changed", system_code: "ENOENT" },
+  { path: "root_0:.", reason: "directory_unavailable", system_code: "ENOENT" },
+  { path: "root_0:.", reason: "symlink_not_followed", system_code: null },
+] as const)("rejects an inconsistent omission %j", (omission) => {
+  expect(() =>
+    parseProcessCapture(captureWithEnumerationOmission(omission)),
+  ).toThrow("enumeration_omissions");
+});
+
+it("requires entry-unavailability details and matching aggregate reasons", () => {
+  const capture = captureWithEnumerationOmission({
+    path: "root_0:.",
+    reason: "entry_unavailable",
+    system_code: "ENOENT",
+  });
+  for (const changes of [
+    { enumeration_omissions: [] },
+    { enumeration_reasons: ["identity_changed"] },
+    {
+      enumeration_omissions: [
+        ...capture.truncation_details.filesystem_after.enumeration_omissions,
+        ...capture.truncation_details.filesystem_after.enumeration_omissions,
+      ],
+    },
+  ])
+    expect(() =>
+      parseProcessCapture({
+        ...capture,
+        truncation_details: {
+          ...capture.truncation_details,
+          filesystem_after: {
+            ...capture.truncation_details.filesystem_after,
+            ...changes,
+          },
+        },
+      }),
+    ).toThrow("enumeration_omissions");
+});
+
+it("binds unfollowed coverage to observed symlink metadata without inventing an OS failure", () => {
+  const partial = captureWithEnumerationOmission({
+    path: "root_0:.",
+    reason: "symlink_not_followed",
+    system_code: null,
+  });
+  const link = {
+    path: "root_0:.",
+    type: "symlink" as const,
+    mode: 0o120777,
+    size: 7,
+    sha256: null,
+    symlink_target: "reports",
+    symlink_target_hex: "7265706f727473",
+  };
+  const effect = {
+    path: link.path,
+    status: "created" as const,
+    before: null,
+    after: link,
+  };
+  const capture = {
+    ...partial,
+    files_after: [link],
+    filesystem_effects: [effect],
+    filesystem_checkpoints: partial.filesystem_checkpoints.map((checkpoint) =>
+      checkpoint.name === "after_settlement"
+        ? { ...checkpoint, files: [link], effects: [effect] }
+        : checkpoint,
+    ),
+  };
+  expect(parseProcessCapture(capture)).toEqual(capture);
+  for (const changes of [
+    { enumeration_omissions: [] },
+    {
+      enumeration_omissions: [
+        {
+          path: link.path,
+          reason: "symlink_not_followed",
+          system_code: "ENOENT",
+        },
+      ],
+    },
+  ])
+    expect(() =>
+      parseProcessCapture({
+        ...capture,
+        truncation_details: {
+          ...capture.truncation_details,
+          filesystem_after: {
+            ...capture.truncation_details.filesystem_after,
+            ...changes,
+          },
+        },
+      }),
+    ).toThrow("enumeration_omissions");
+  expect(() =>
+    parseProcessCapture({
+      ...capture,
+      files_after: [{ ...link, type: "directory", symlink_target: null }],
+    }),
+  ).toThrow("enumeration_omissions");
+});
+
+it("requires top-level filesystem facts to match their checkpoints", () => {
+  const baseline = emptyCapture();
+  const file = {
+    path: "root_0:created.txt",
+    type: "file" as const,
+    mode: 0o100644,
+    size: 4,
+    sha256: "b".repeat(64),
+    symlink_target: null,
+  };
+  const effect = {
+    path: file.path,
+    status: "created" as const,
+    before: null,
+    after: file,
+  };
+  const topLevelOnly = {
+    ...baseline,
+    files_after: [file],
+    filesystem_effects: [effect],
+    truncation_details: {
+      ...baseline.truncation_details,
+      filesystem_after: {
+        ...baseline.truncation_details.filesystem_after,
+        hashed_bytes: 4,
+      },
+    },
+  };
+  const consistent = {
+    ...topLevelOnly,
+    filesystem_checkpoints: baseline.filesystem_checkpoints.map((checkpoint) =>
+      checkpoint.name === "after_settlement"
+        ? { ...checkpoint, files: [file], effects: [effect] }
+        : checkpoint,
+    ),
+  };
+  expect(parseProcessCapture(consistent)).toEqual(consistent);
+  const withCheckpointFiles = (
+    name: string,
+    files: (typeof baseline.files_before)[number][],
+  ) =>
+    consistent.filesystem_checkpoints.map((checkpoint) =>
+      checkpoint.name === name ? { ...checkpoint, files } : checkpoint,
+    );
+  for (const contradictory of [
+    topLevelOnly,
+    { ...consistent, filesystem_effects: [] },
+    {
+      ...consistent,
+      filesystem_checkpoints: withCheckpointFiles("after_settlement", []),
+    },
+    {
+      ...consistent,
+      filesystem_checkpoints: withCheckpointFiles("before", [file]),
+    },
+    {
+      ...baseline,
+      filesystem_checkpoints: baseline.filesystem_checkpoints.map(
+        (checkpoint) =>
+          checkpoint.name === "before"
+            ? { ...checkpoint, effects: [effect] }
+            : checkpoint,
+      ),
+    },
+  ])
+    expect(rejectedPaths(contradictory)).toEqual(["filesystem_checkpoints"]);
+});
 
 it("never considers truncated captures equivalent", () => {
   const complete = emptyCapture();
@@ -54,6 +448,41 @@ it("rejects altered v4 commitments and accepts canonical key reordering", () => 
   ).toThrow("executable_identity");
 });
 
+it("withholds the root process identity exactly when PID normalization is selected", () => {
+  const capture = emptyCapture();
+  const observed = {
+    state: "observed",
+    pid: 4242,
+    start_time: "linux-starttime:1",
+  } as const;
+  const withPids = (pids: boolean, root_process: object) =>
+    parseProcessCapture({
+      ...capture,
+      normalization: { ...capture.normalization, pids },
+      manifest: {
+        ...capture.manifest,
+        root_process,
+        normalization_sha256: digestProcessCommitment({
+          ...capture.normalization,
+          pids,
+        }),
+      },
+    });
+
+  expect(
+    () => withPids(true, observed),
+    "a normalized capture never commits the raw root PID",
+  ).toThrow("root_process");
+  expect(
+    () => withPids(false, { state: "withheld-by-caller" }),
+    "an identity is withheld only by the caller's normalization",
+  ).toThrow("root_process");
+  expect(
+    withPids(false, observed).manifest.root_process,
+    "an unnormalized capture keeps the observed root",
+  ).toEqual(observed);
+});
+
 it("requires producer coverage accounting in every parsed capture", () => {
   const capture = emptyCapture();
   const { truncation_details: _details, ...missingCoverage } = capture;
@@ -62,9 +491,79 @@ it("requires producer coverage accounting in every parsed capture", () => {
   );
 });
 
-it("rejects settlement and cleanup combinations that cannot occur", () => {
+it("requires rendered normalization omissions to be a subset of unknown-size frames", () => {
+  const complete = emptyCapture();
+  const withRenderedCoverage = (
+    observed_frames: number,
+    unknown_size_frames: number | undefined,
+    normalization_over_budget_frames: number | undefined,
+  ) => ({
+    ...complete,
+    truncated: observed_frames > 0,
+    truncation_details: {
+      ...complete.truncation_details,
+      rendered_terminal: {
+        ...complete.truncation_details.rendered_terminal,
+        observed_frames,
+        ...(unknown_size_frames === undefined ? {} : { unknown_size_frames }),
+        ...(normalization_over_budget_frames === undefined
+          ? {}
+          : { normalization_over_budget_frames }),
+      },
+    },
+  });
+
+  for (const capture of [
+    complete,
+    withRenderedCoverage(1, 1, undefined),
+    withRenderedCoverage(2, 2, 1),
+  ])
+    expect(parseProcessCapture(capture)).toEqual(capture);
+
+  for (const capture of [
+    withRenderedCoverage(0, undefined, 1),
+    withRenderedCoverage(1, undefined, 1),
+    withRenderedCoverage(2, 1, 2),
+  ])
+    expect(rejectedPaths(capture)).toContain(
+      "truncation_details.rendered_terminal.normalization_over_budget_frames",
+    );
+});
+
+it("does not infer normalized retention budget from missing scenario defaults", () => {
   const capture = emptyCapture();
-  expect(() =>
+  const scenario = {
+    ...capture.manifest.scenario,
+    limits: {
+      files: 10_000,
+      file_bytes: 10_000_000,
+      processes: 1_000,
+      filesystem_depth: 16,
+    },
+  };
+  expect(
+    rejectedPaths({
+      ...capture,
+      manifest: {
+        ...capture.manifest,
+        scenario,
+        full_scenario_sha256: digestProcessCommitment(scenario),
+      },
+      truncation_details: {
+        ...capture.truncation_details,
+        normalized_terminal: {
+          budget_bytes: 1_000_000,
+          retained_bytes: 0,
+          omitted_frames: 0,
+        },
+      },
+    }),
+  ).toContain("manifest.scenario.limits.output_bytes");
+});
+
+it("accepts post-quiescence cleanup and rejects unverified settlement combinations", () => {
+  const capture = emptyCapture();
+  expect(
     parseProcessCapture({
       ...capture,
       settlement: {
@@ -73,7 +572,9 @@ it("rejects settlement and cleanup combinations that cannot occur", () => {
         cleanup_outcome: "cleaned",
       },
     }),
-  ).toThrow("cleanup_outcome");
+  ).toMatchObject({
+    settlement: { state: "quiesced", cleanup_outcome: "cleaned" },
+  });
   expect(() =>
     parseProcessCapture({
       ...capture,
@@ -86,20 +587,22 @@ it("rejects settlement and cleanup combinations that cannot occur", () => {
   ).toThrow("cleanup_outcome");
 });
 
+const recordedFinalization = () => ({
+  requested_ms: 500,
+  exit_code: null,
+  signals: [
+    {
+      signal: "SIGTERM" as const,
+      sent_at_ms: 0,
+      delivery: "signaled" as const,
+    },
+  ],
+  elapsed_ms: 10,
+});
+
 it("rejects finalization evidence that no deadline could have produced", () => {
   const capture = emptyCapture();
-  const finalization = {
-    requested_ms: 500,
-    exit_code: null,
-    signals: [
-      {
-        signal: "SIGTERM" as const,
-        sent_at_ms: 0,
-        delivery: "signaled" as const,
-      },
-    ],
-    elapsed_ms: 10,
-  };
+  const finalization = recordedFinalization();
   expect(
     () =>
       parseProcessCapture({
@@ -173,18 +676,7 @@ const withCommittedFinalization = (
 };
 
 it("binds finalization evidence to the committed finalization interval", () => {
-  const finalization = {
-    requested_ms: 500,
-    exit_code: null,
-    signals: [
-      {
-        signal: "SIGTERM" as const,
-        sent_at_ms: 0,
-        delivery: "signaled" as const,
-      },
-    ],
-    elapsed_ms: 10,
-  };
+  const finalization = recordedFinalization();
   const exit = { code: null, signal: null, reason: "timeout", finalization };
 
   expect(
@@ -211,113 +703,104 @@ it("binds finalization evidence to the committed finalization interval", () => {
   ).toThrow("finalization");
 });
 
-it("validates finalization signal observations", () => {
-  const finalization = {
-    requested_ms: 500,
-    exit_code: null,
+it.each<{
+  rule: string;
+  reason: "exited" | "timeout" | "cancelled";
+  signals?: readonly (readonly ["SIGTERM" | "SIGKILL", number])[];
+  elapsed_ms?: number | null;
+  issue: string | undefined;
+}>([
+  {
+    rule: "refuses finalization on an ordinary exit",
+    reason: "exited",
+    issue: "finalization",
+  },
+  {
+    rule: "requires SIGTERM first",
+    reason: "timeout",
+    signals: [["SIGKILL", 500]],
+    issue: "SIGTERM",
+  },
+  {
+    rule: "allows one SIGKILL",
+    reason: "timeout",
     signals: [
-      {
-        signal: "SIGTERM" as const,
-        sent_at_ms: 0,
-        delivery: "signaled" as const,
-      },
+      ["SIGTERM", 0],
+      ["SIGKILL", 500],
+      ["SIGKILL", 600],
     ],
-    elapsed_ms: 10,
-  };
-  expect(
-    finalizationConsistencyIssue({
-      reason: "exited",
-      finalization,
-    }),
-    "an exited reason cannot carry finalization",
-  ).toContain("finalization");
-  expect(
-    finalizationConsistencyIssue({
-      reason: "timeout",
+    issue: "one final SIGKILL",
+  },
+  {
+    rule: "keeps attempts in time order",
+    reason: "timeout",
+    signals: [
+      ["SIGTERM", 10],
+      ["SIGKILL", 5],
+    ],
+    issue: "must not decrease",
+  },
+  {
+    rule: "refuses an early SIGKILL after a timeout",
+    reason: "timeout",
+    signals: [
+      ["SIGTERM", 0],
+      ["SIGKILL", 499],
+    ],
+    issue: "requested interval",
+  },
+  {
+    rule: "accepts an early SIGKILL after a cancellation",
+    reason: "cancelled",
+    signals: [
+      ["SIGTERM", 0],
+      ["SIGKILL", 1],
+    ],
+    issue: undefined,
+  },
+  {
+    rule: "refuses an exit before the first attempt",
+    reason: "timeout",
+    signals: [["SIGTERM", 1]],
+    elapsed_ms: 0,
+    issue: "elapsed_ms",
+  },
+  {
+    rule: "requires an elapsed time for an observed exit",
+    reason: "timeout",
+    elapsed_ms: null,
+    issue: "elapsed_ms",
+  },
+])(
+  "$rule in finalization evidence",
+  ({ reason, signals, elapsed_ms, issue }) => {
+    const recorded = recordedFinalization();
+    const found = finalizationConsistencyIssue({
+      reason,
       finalization: {
-        ...finalization,
-        signals: [{ signal: "SIGKILL", sent_at_ms: 500 }],
+        ...recorded,
+        ...(signals === undefined
+          ? {}
+          : {
+              signals: signals.map(([signal, sent_at_ms]) => ({
+                signal,
+                sent_at_ms,
+              })),
+            }),
+        ...(elapsed_ms === undefined ? {} : { elapsed_ms }),
       },
-    }),
-    "the first attempt is SIGTERM",
-  ).toContain("SIGTERM");
-  expect(
-    finalizationConsistencyIssue({
-      reason: "timeout",
-      finalization: {
-        ...finalization,
-        signals: [
-          { signal: "SIGTERM", sent_at_ms: 0 },
-          { signal: "SIGKILL", sent_at_ms: 500 },
-          { signal: "SIGKILL", sent_at_ms: 600 },
-        ],
-      },
-    }),
-    "only one SIGKILL is allowed",
-  ).toContain("one final SIGKILL");
-  expect(
-    finalizationConsistencyIssue({
-      reason: "timeout",
-      finalization: {
-        ...finalization,
-        signals: [
-          { signal: "SIGTERM", sent_at_ms: 10 },
-          { signal: "SIGKILL", sent_at_ms: 5 },
-        ],
-      },
-    }),
-    "attempt times stay ordered",
-  ).toContain("must not decrease");
-  expect(
-    finalizationConsistencyIssue({
-      reason: "timeout",
-      finalization: {
-        ...finalization,
-        signals: [
-          { signal: "SIGTERM", sent_at_ms: 0 },
-          { signal: "SIGKILL", sent_at_ms: 499 },
-        ],
-      },
-    }),
-    "a non-cancelled early SIGKILL is rejected",
-  ).toContain("requested interval");
-  expect(
-    finalizationConsistencyIssue({
-      reason: "cancelled",
-      finalization: {
-        ...finalization,
-        signals: [
-          { signal: "SIGTERM", sent_at_ms: 0 },
-          { signal: "SIGKILL", sent_at_ms: 1 },
-        ],
-      },
-    }),
-    "a cancelled early SIGKILL is accepted",
-  ).toBeUndefined();
-  expect(
-    finalizationConsistencyIssue({
-      reason: "timeout",
-      finalization: {
-        ...finalization,
-        signals: [{ signal: "SIGTERM", sent_at_ms: 1 }],
-        elapsed_ms: 0,
-      },
-    }),
-    "the observed exit cannot precede the first attempt",
-  ).toContain("elapsed_ms");
-  expect(
-    finalizationConsistencyIssue({
-      reason: "timeout",
-      finalization: { ...finalization, elapsed_ms: null },
-    }),
-    "an observed exit requires elapsed time",
-  ).toContain("elapsed_ms");
+    });
+    if (issue === undefined) expect(found).toBeUndefined();
+    else expect(found).toContain(issue);
+  },
+);
+
+it("requires finalization evidence after a deadline with a committed interval", () => {
   expect(
     finalizationConsistencyIssue(
       { reason: "timeout" },
       { finalization_ms: 500 },
     ),
-    "a deadline exit with a committed interval must carry the record",
   ).toContain("finalization evidence");
 });
 
@@ -349,18 +832,7 @@ it("validates finalization evidence in partial captures and rejects malformed re
       execution_failure: "capture ended after a fixture error",
     });
   };
-  const finalization = {
-    requested_ms: 500,
-    exit_code: null,
-    signals: [
-      {
-        signal: "SIGTERM" as const,
-        sent_at_ms: 0,
-        delivery: "signaled" as const,
-      },
-    ],
-    elapsed_ms: 10,
-  };
+  const finalization = recordedFinalization();
 
   expect(
     partial({ code: null, signal: null, reason: "timeout" }).success,
@@ -406,7 +878,16 @@ it("validates finalization evidence in partial captures and rejects malformed re
         }),
       ),
     "only SIGTERM can start finalization",
-  ).toThrow();
+  ).toThrow(
+    expect.objectContaining({
+      issues: [
+        expect.objectContaining({
+          path: ["exit", "finalization", "signals", 0, "signal"],
+          code: "invalid_value",
+        }),
+      ],
+    }),
+  );
   expect(
     () =>
       parseProcessCapture(
@@ -418,7 +899,16 @@ it("validates finalization evidence in partial captures and rejects malformed re
         }),
       ),
     "elapsed time cannot be negative",
-  ).toThrow();
+  ).toThrow(
+    expect.objectContaining({
+      issues: expect.arrayContaining([
+        expect.objectContaining({
+          path: ["exit", "finalization", "elapsed_ms"],
+          code: "too_small",
+        }),
+      ]),
+    }),
+  );
 });
 
 it("binds the comparison contract to the committed finalization interval", () => {
@@ -438,154 +928,53 @@ it("binds the comparison contract to the committed finalization interval", () =>
   ).toThrow("comparison_contract");
 });
 
-// This single scenario shares one deliberately complete incomplete-capture fixture.
-// oxlint-disable-next-line max-lines-per-function
-it("validates finalization evidence in incomplete observations", () => {
-  const finalization = {
-    requested_ms: 500,
-    exit_code: null,
-    signals: [
-      {
-        signal: "SIGTERM" as const,
-        sent_at_ms: 0,
-        delivery: "signaled" as const,
-      },
-    ],
-    elapsed_ms: 10,
-  };
+const incompleteObservation = (
+  exit: Record<string, unknown> | undefined,
+  manifest: ReturnType<typeof withCommittedFinalization>["manifest"],
+  incompleteFinalization?: Record<string, unknown>,
+) => {
   const unavailable = { state: "unavailable", reason: "not observed" };
-  const incomplete = (
-    exit: Record<string, unknown> | undefined,
-    manifest: ReturnType<typeof withCommittedFinalization>["manifest"],
-    incompleteFinalization: Record<string, unknown> | undefined = undefined,
-  ) => {
-    const result = partialProcessCaptureObservationSchema.safeParse({
-      observations: {
-        target_pid: unavailable,
-        frames: { state: "available", value: [] },
-        rendered_frames: unavailable,
-        interaction_events: unavailable,
-        exit:
-          exit === undefined
-            ? unavailable
-            : { state: "available", value: exit },
-        finalization:
-          incompleteFinalization === undefined
-            ? unavailable
-            : { state: "available", value: incompleteFinalization },
-        settlement: unavailable,
-        process_samples: unavailable,
-        filesystem_snapshots: { before: unavailable, after: unavailable },
-        event_journal: unavailable,
-        manifest: { state: "available", value: manifest },
-      },
-      cleanup: {
-        owned_process_group: { state: "cleaned", reason: null },
-        terminal_renderer: { state: "cleaned", reason: null },
-        temporary_root: { state: "cleaned", reason: null },
-      },
-      execution_failure: "capture ended after a fixture error",
-    });
-    return {
-      success: result.success,
-      messages: result.success
-        ? ""
-        : result.error.issues.map(({ message }) => message).join("; "),
-    };
+  const result = partialProcessCaptureObservationSchema.safeParse({
+    observations: {
+      target_pid: unavailable,
+      frames: { state: "available", value: [] },
+      rendered_frames: unavailable,
+      interaction_events: unavailable,
+      exit:
+        exit === undefined ? unavailable : { state: "available", value: exit },
+      finalization:
+        incompleteFinalization === undefined
+          ? unavailable
+          : { state: "available", value: incompleteFinalization },
+      settlement: unavailable,
+      process_samples: unavailable,
+      filesystem_snapshots: { before: unavailable, after: unavailable },
+      event_journal: unavailable,
+      manifest: { state: "available", value: manifest },
+    },
+    cleanup: {
+      owned_process_group: { state: "cleaned", reason: null },
+      terminal_renderer: { state: "cleaned", reason: null },
+      temporary_root: { state: "cleaned", reason: null },
+    },
+    execution_failure: "capture ended after a fixture error",
+  });
+  return {
+    success: result.success,
+    messages: result.success
+      ? ""
+      : result.error.issues.map(({ message }) => message).join("; "),
   };
+};
+
+const incompleteCases = () => {
+  const finalization = recordedFinalization();
   const timeout = { code: null, signal: null, reason: "timeout" };
   const normal = { code: 0, signal: null, reason: "exited" };
   const committed = withCommittedFinalization(500, timeout).manifest;
-
-  expect(
-    incomplete({ ...timeout, finalization }, committed).success,
-    "a consistent incomplete record is accepted",
-  ).toBe(true);
-  expect(
-    incomplete({ ...timeout, finalization }, committed, { ...finalization })
-      .success,
-    "matching exit and sibling finalization observations are accepted",
-  ).toBe(true);
-  const disagreement = incomplete({ ...timeout, finalization }, committed, {
-    ...finalization,
-    elapsed_ms: 11,
-  });
-  expect(
-    disagreement.success,
-    "conflicting finalization observations are rejected",
-  ).toBe(false);
-  expect(disagreement.messages, "the conflict names finalization").toContain(
-    "finalization observation must agree",
-  );
-  expect(
-    incomplete(undefined, committed, { ...finalization, elapsed_ms: null })
-      .success,
-    "a finalization observed without an exit permits null elapsed time",
-  ).toBe(true);
-  const unavailableExitElapsed = incomplete(undefined, committed, finalization);
-  expect(
-    unavailableExitElapsed.success,
-    "a finalization without an exit rejects a claimed elapsed time",
-  ).toBe(false);
-  expect(
-    unavailableExitElapsed.messages,
-    "the unavailable-exit rule names elapsed_ms",
-  ).toContain("elapsed_ms");
-  const sigkillFirst = incomplete(undefined, committed, {
-    ...finalization,
-    elapsed_ms: null,
-    signals: [{ signal: "SIGKILL", sent_at_ms: 0, delivery: "signaled" }],
-  });
-  expect(
-    sigkillFirst.success,
-    "an incomplete finalization still starts with SIGTERM",
-  ).toBe(false);
-  expect(
-    sigkillFirst.messages,
-    "only the SIGTERM-first rule fires, not the null-elapsed rule",
-  ).toContain("start with SIGTERM");
-  expect(
-    incomplete(normal, withCommittedFinalization(undefined, normal).manifest)
-      .success,
-    "an incomplete capture that never committed an interval is accepted",
-  ).toBe(true);
-  expect(
-    incomplete(
-      { code: 0, signal: null, reason: "exited", finalization },
-      committed,
-    ).success,
-    "an incomplete exit cannot finalize without a deadline",
-  ).toBe(false);
-  expect(
-    incomplete(
-      { ...timeout, finalization: { ...finalization, requested_ms: 700 } },
-      committed,
-    ).success,
-    "an incomplete record must match the committed interval",
-  ).toBe(false);
-  const scenarioOnly = withCommittedFinalization(
-    500,
-    normal,
-    "absent",
-  ).manifest;
-  const comparisonOnly = withCommittedFinalization(
-    undefined,
-    normal,
-    500,
-  ).manifest;
-  const differing = withCommittedFinalization(500, normal, 900).manifest;
-  for (const [label, manifest] of [
-    ["a scenario interval missing from the comparison contract", scenarioOnly],
-    ["a comparison interval the scenario never committed", comparisonOnly],
-    ["differing intervals", differing],
-  ] as const) {
-    const verdict = incomplete(normal, manifest);
-    expect(verdict.success, `${label} is rejected`).toBe(false);
-    expect(
-      verdict.messages,
-      `${label} is rejected for the comparison contract`,
-    ).toContain("comparison_contract");
-  }
+  const scenarioOnly = withCommittedFinalization(500, normal, "absent");
+  const comparisonOnly = withCommittedFinalization(undefined, normal, 500);
+  const differing = withCommittedFinalization(500, normal, 900);
   const earlyKill = {
     requested_ms: 500,
     exit_code: null,
@@ -595,37 +984,112 @@ it("validates finalization evidence in incomplete observations", () => {
       { signal: "SIGKILL", sent_at_ms: 40, delivery: "unverified" },
     ],
   };
-  expect(
-    incomplete(
-      {
-        code: null,
-        signal: null,
-        reason: "cancelled",
-        finalization: earlyKill,
-      },
-      committed,
-      earlyKill,
-    ).success,
-    "a cancellation may keep an early SIGKILL attempt",
-  ).toBe(true);
-  const earlyKillDeadline = incomplete(
-    { ...timeout, finalization: earlyKill },
-    committed,
-    earlyKill,
-  );
-  expect(
-    earlyKillDeadline.success,
-    "a deadline exit cannot carry a SIGKILL before the requested interval",
-  ).toBe(false);
-  expect(
-    earlyKillDeadline.messages,
-    "the early SIGKILL negative isolates the requested interval rule",
-  ).toContain("requested interval");
-  expect(
-    incomplete(undefined, differing).success,
-    "an unavailable exit still cannot hide a contradictory manifest",
-  ).toBe(false);
-});
+  const deadline = { ...timeout, finalization };
+  return [
+    {
+      name: "a consistent record",
+      observe: () => incompleteObservation(deadline, committed),
+    },
+    {
+      name: "matching exit and separate records",
+      observe: () =>
+        incompleteObservation(deadline, committed, { ...finalization }),
+    },
+    {
+      name: "a record without an exit or elapsed time",
+      observe: () =>
+        incompleteObservation(undefined, committed, {
+          ...finalization,
+          elapsed_ms: null,
+        }),
+    },
+    {
+      name: "an ordinary exit without a committed interval",
+      observe: () =>
+        incompleteObservation(
+          normal,
+          withCommittedFinalization(undefined, normal).manifest,
+        ),
+    },
+    {
+      name: "an early SIGKILL after a cancellation",
+      observe: () =>
+        incompleteObservation(
+          { ...timeout, reason: "cancelled", finalization: earlyKill },
+          committed,
+          earlyKill,
+        ),
+    },
+    {
+      name: "conflicting exit and separate records",
+      observe: () =>
+        incompleteObservation(deadline, committed, {
+          ...finalization,
+          elapsed_ms: 11,
+        }),
+      issue: "finalization observation must agree",
+    },
+    {
+      name: "an elapsed time without an exit",
+      observe: () => incompleteObservation(undefined, committed, finalization),
+      issue: "elapsed_ms",
+    },
+    {
+      name: "a record that starts with SIGKILL",
+      observe: () =>
+        incompleteObservation(undefined, committed, {
+          ...finalization,
+          elapsed_ms: null,
+          signals: [{ signal: "SIGKILL", sent_at_ms: 0, delivery: "signaled" }],
+        }),
+      issue: "start with SIGTERM",
+    },
+    {
+      name: "finalization on an ordinary exit",
+      observe: () =>
+        incompleteObservation({ ...normal, finalization }, committed),
+      issue: "finalization",
+    },
+    {
+      name: "a record for another interval",
+      observe: () =>
+        incompleteObservation(
+          { ...timeout, finalization: { ...finalization, requested_ms: 700 } },
+          committed,
+        ),
+      issue: "finalization must match the committed",
+    },
+    {
+      name: "an early SIGKILL after a deadline",
+      observe: () =>
+        incompleteObservation(
+          { ...timeout, finalization: earlyKill },
+          committed,
+          earlyKill,
+        ),
+      issue: "requested interval",
+    },
+    ...[
+      ["an interval only in the scenario", normal, scenarioOnly] as const,
+      ["an interval only in the comparison", normal, comparisonOnly] as const,
+      ["different intervals", normal, differing] as const,
+      ["different intervals without an exit", undefined, differing] as const,
+    ].map(([name, exit, { manifest }]) => ({
+      name,
+      observe: () => incompleteObservation(exit, manifest),
+      issue: "comparison_contract",
+    })),
+  ];
+};
+
+it.each(incompleteCases())(
+  "judges $name in an incomplete observation",
+  ({ observe, issue }) => {
+    const verdict = observe();
+    expect(verdict.success, verdict.messages).toBe(issue === undefined);
+    expect(verdict.messages).toContain(issue ?? "");
+  },
+);
 
 it("rejects chronologically impossible or repeated finalization attempts", () => {
   const attempt = (signal: "SIGTERM" | "SIGKILL", sent_at_ms: number) => ({
@@ -755,6 +1219,14 @@ it("requires an explicit journal and validates complete journals", () => {
       ),
       "unique",
     ],
+    [
+      eventJournal.map((entry) =>
+        entry.collection === "lifecycle"
+          ? { ...entry, index: 1 - entry.index }
+          : entry,
+      ),
+      "follow collection order",
+    ],
     [eventJournal.slice(0, 3), "every captured observation"],
     [
       eventJournal.map((entry, index) =>
@@ -784,7 +1256,16 @@ it("rejects old executable identity representations without migration", () => {
   } = capture.manifest;
   expect(() =>
     parseProcessCapture({ ...capture, manifest: oldManifest }),
-  ).toThrow();
+  ).toThrow(
+    expect.objectContaining({
+      issues: expect.arrayContaining([
+        expect.objectContaining({
+          path: ["manifest", "selected_executable_sha256"],
+          code: "invalid_type",
+        }),
+      ]),
+    }),
+  );
   expect(() =>
     parseProcessCapture({
       ...capture,
@@ -796,7 +1277,7 @@ it("rejects old executable identity representations without migration", () => {
   ).toThrow("legacy_executable_sha256");
 });
 
-it("requires compatible contracts and enforces capture age through a clock seam", () => {
+it("requires compatible contracts and enforces capture age", () => {
   const capture = emptyCapture();
   expect(() =>
     compareProcessCaptures(capture, {
@@ -822,11 +1303,17 @@ it("requires compatible contracts and enforces capture age through a clock seam"
       ],
     }),
   );
+  const completedAt = new Date(Date.now() - 86_400_000).toISOString();
+  const stale = {
+    ...capture,
+    manifest: {
+      ...capture.manifest,
+      started_at: completedAt,
+      completed_at: completedAt,
+    },
+  };
   expect(() =>
-    compareProcessCaptures(capture, capture, {
-      maxCaptureAgeMs: 1,
-      now: () => Date.parse("2026-01-01T00:00:01.000Z"),
-    }),
+    compareProcessCaptures(stale, stale, { maxCaptureAgeMs: 1_000 }),
   ).toThrow(
     expect.objectContaining({
       issues: [
@@ -838,4 +1325,54 @@ it("requires compatible contracts and enforces capture age through a clock seam"
       ],
     }),
   );
+});
+
+it("requires interaction dispatch times to follow their sequence", () => {
+  const capture = emptyCapture();
+  const interaction = (sequence: number, dispatched: number) => ({
+    sequence,
+    scheduled_at_ms: 0,
+    dispatched_at_ms: dispatched,
+    type: "input" as const,
+    data: "x",
+    outcome: "dispatched" as const,
+  });
+  const issues = (dispatched: readonly number[]) =>
+    processCaptureIssues({
+      ...capture,
+      interaction_events: dispatched.map((at, index) => interaction(index, at)),
+    }).filter(({ message }) => message.includes("dispatch timestamps"));
+  expect(issues([5, 5, 10])).toEqual([]);
+  expect(issues([10, 5])).toEqual([
+    {
+      path: "interaction_events",
+      message: expect.stringContaining("dispatch timestamps must be ordered"),
+    },
+  ]);
+});
+
+it("validates private interaction fields together while retaining legacy captures", () => {
+  const event = {
+    sequence: 0,
+    scheduled_at_ms: 0,
+    dispatched_at_ms: 0,
+    type: "input",
+    data: "",
+    outcome: "dispatched",
+  };
+  const shape = processCaptureSchema.shape.interaction_events;
+  expect(
+    shape.safeParse([{ ...event, sensitive: true, input_bytes: 6 }]).success,
+  ).toBe(true);
+  expect(
+    shape.safeParse([{ ...event, data: "<redacted-input:6-bytes>" }]).success,
+  ).toBe(true);
+  for (const invalid of [
+    { ...event, sensitive: true },
+    { ...event, input_bytes: 6 },
+    { ...event, sensitive: true, input_bytes: 6, data: "original" },
+    { ...event, sensitive: true, input_bytes: 6, type: "signal" },
+  ])
+    expect(shape.safeParse([invalid]).success).toBe(false);
+  expect(() => parseProcessCapture(emptyCapture())).not.toThrow();
 });

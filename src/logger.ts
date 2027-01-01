@@ -1,18 +1,6 @@
 import pino, { type Logger } from "pino";
-import { z } from "zod";
+import type { LogLevel } from "./config/processStart.js";
 
-/** Supported structured log levels at the process boundary. */
-export type LogLevel = z.infer<typeof logLevelSchema>;
-
-const logLevelSchema = z
-  .enum(["trace", "debug", "info", "warn", "error", "fatal", "silent"])
-  .default("info");
-
-/** Parse the optional REA_LOG_LEVEL environment variable. */
-export const parseLogLevel = (value: unknown): LogLevel =>
-  logLevelSchema.parse(value);
-
-/** Create a JSON logger on stderr so protocol and CLI result stdout stay valid. */
 export const createLogger = (mode: "mcp" | "cli", level: LogLevel): Logger =>
   pino(
     {
@@ -22,5 +10,4 @@ export const createLogger = (mode: "mcp" | "cli", level: LogLevel): Logger =>
     pino.destination({ dest: 2, sync: false }),
   );
 
-/** Logger used by embedders that have not opted into process output. */
 export const silentLogger = pino({ level: "silent" });
