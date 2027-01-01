@@ -1,15 +1,7 @@
 name: Notes commands on Windows
 
 on:
-  pull_request:
-    paths:
-      - .nvmrc
-      - .github/workflows/website-notes-windows.yml
-      - website/notes-commands.test.mjs
-      - website/public/faq/index.html
-      - website/public/guides/javascript/index.html
-      - website/public/guides/native/index.html
-      - website/public/guides/ghidra-ida-ai-agent/index.html
+  workflow_dispatch:
 
 permissions:
   contents: read

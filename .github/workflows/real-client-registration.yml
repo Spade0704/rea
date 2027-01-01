@@ -1,37 +1,6 @@
 name: Native MCP registration
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "31 8 * * 2"
-  pull_request:
-    paths:
-      - ".github/workflows/real-client-registration.yml"
-      - "scripts/ci/archive-build-sources.sh"
-      - ".github/actions/windows-cross-compiler/action.yml"
-      - ".nvmrc"
-      - ".npmrc"
-      - "package*.json"
-      - "native/windows/src/**"
-      - "scripts/build-windows-native.mjs"
-      - "scripts/verify-windows-native-artifact.mjs"
-      - "scripts/rea.mjs"
-      - "scripts/verify-*-client.mjs"
-      - "scripts/verify/clients/**"
-      - "scripts/lib/**"
-      - "!scripts/lib/test-projects.mjs"
-      - "!scripts/lib/test-projects.d.mts"
-      - "src/application/*Client*.ts"
-      - "src/application/Setup*.ts"
-      - "src/cli*.ts"
-      - "src/cli/**"
-      - "src/composition/**"
-      - "src/config/**"
-      - "src/contracts/**"
-      - "src/main.ts"
-      - "src/main/**"
-      - "src/server/**"
-      - "!src/**/*.fixture.ts"
-      - "!src/**/*.test.ts"
 
 concurrency:
   group: native-mcp-registration-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}

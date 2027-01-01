@@ -1,6 +1,13 @@
 name: Ghidra bridge source compilation
 
 on:
+  workflow_dispatch:
+    inputs:
+      arm64_host:
+        description: Run the bridge and real ARM CLI/MCP checks on a native Linux arm64 host.
+        type: boolean
+        default: false
+
   workflow_call:
     inputs:
       build_cache_artifact:
@@ -17,12 +24,6 @@ on:
       TURBO_TOKEN:
         description: Remote cache token. Only trusted callers pass it.
         required: false
-  workflow_dispatch:
-    inputs:
-      arm64_host:
-        description: Run the bridge and real ARM CLI/MCP checks on a native Linux arm64 host.
-        type: boolean
-        default: false
 
 permissions:
   contents: read

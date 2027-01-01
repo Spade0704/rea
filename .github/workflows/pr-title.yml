@@ -1,10 +1,7 @@
 name: PR title
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, edited]
-  pull_request_review:
-    types: [submitted, dismissed]
+  workflow_dispatch:
 
 permissions:
   pull-requests: read

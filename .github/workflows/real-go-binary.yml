@@ -1,6 +1,8 @@
 name: Real Go binary metadata
 
 on:
+  workflow_dispatch:
+
   workflow_call:
     inputs:
       build_cache_artifact:
@@ -17,7 +19,6 @@ on:
       TURBO_TOKEN:
         description: Remote cache token. Only trusted callers pass it.
         required: false
-  workflow_dispatch:
 
 permissions:
   contents: read

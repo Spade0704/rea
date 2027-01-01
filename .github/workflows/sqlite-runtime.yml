@@ -1,6 +1,7 @@
 name: SQLite runtime compatibility
 
 on:
+  workflow_dispatch:
   workflow_call:
     inputs:
       packed_runtime:

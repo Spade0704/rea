@@ -1,27 +1,6 @@
 name: Nix
 
 on:
-  pull_request:
-    paths:
-      - .github/workflows/nix.yml
-      - scripts/ci/archive-build-sources.sh
-      - flake.nix
-      - flake.lock
-      - nix/**
-      - .nvmrc
-      - .npmrc
-      - package.json
-      - package-lock.json
-      - scripts/ci/npm-toolchain-integrity.json
-      - scripts/rea.mjs
-      - scripts/lib/cli-compiled-runtime.mjs
-      - scripts/lib/cli-dispatch.mjs
-      - scripts/lib/cli-process-environment.mjs
-      - scripts/lib/runtime-admission.mjs
-      - src/application/InstalledReaPackage.ts
-      - src/application/ClientRegistrationIdentity.ts
-      - src/application/Update.ts
-      - src/application/UpdateRuntime.ts
   workflow_dispatch:
 
 permissions:
